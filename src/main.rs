@@ -549,16 +549,11 @@ impl<'a> Backend<'a> {
                 eprintln!("[could not go back to a DeltaNet snapshot: {e}]");
                 s.reset().map_or(s.pos, |_| 0)
             }),
-            Backend::InklingGpu(m, _) => {
-                if pos == m.pos {
-                    pos
-                } else {
-                    if let Err(e) = m.reset() {
-                        eprintln!("[could not clear the Inkling state: {e}]");
-                    }
-                    0
-                }
-            }
+            Backend::InklingGpu(m, _) => m.truncate(pos).unwrap_or_else(|e| {
+                eprintln!("[could not go back to an Inkling snapshot: {e}]");
+                let _ = m.reset();
+                0
+            }),
         }
     }
 
@@ -571,7 +566,11 @@ impl<'a> Backend<'a> {
                     eprintln!("[could not keep a DeltaNet snapshot: {e}]");
                 }
             }
-            Backend::InklingGpu(..) => {}
+            Backend::InklingGpu(m, _) => {
+                if let Err(e) = m.snapshot() {
+                    eprintln!("[could not snapshot Inkling state: {e}]");
+                }
+            }
         }
     }
 }

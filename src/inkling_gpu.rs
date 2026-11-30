@@ -836,6 +836,273 @@ __global__ void ink_softcap(float* x, int n, float cap) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }
+
+__device__ __forceinline__ float fp4_val(int nib) {
+    int m = nib & 7;
+    int v = m < 5 ? m : (m == 5 ? 6 : (m == 6 ? 8 : 12));
+    return (float)((nib & 8) ? -v : v);
+}
+
+// Convert raw NVFP4 blocks (64 values = 36 bytes: 4 UE4M3 scales + 32 nibble bytes) to Fmt::Q8 (32 i8 + f32 d).
+// One warp (32 threads) converts one 32-value Q8 block.
+__global__ void ink_nvfp4_raw_to_q8(const unsigned char* __restrict__ raw, signed char* __restrict__ q_out, float* __restrict__ d_out, int blocks32) {
+    const int b32 = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b32 >= blocks32) return;
+    const int b64 = b32 >> 1, half = b32 & 1;
+    const int sub = lane >> 4, j = lane & 7, hi = (lane >> 3) & 1;
+    const unsigned char* blk = raw + (size_t)b64 * 36;
+    const float s = ue4m3(blk[half * 2 + sub]);
+    const unsigned char byte = blk[4 + half * 16 + sub * 8 + j];
+    const int nib = hi ? (byte >> 4) : (byte & 0xf);
+    const float v = fp4_val(nib) * s;
+    const float amax = warp_max(fabsf(v));
+    const float d = amax * (1.f / 127.f);
+    const float inv = d > 0.f ? (127.f / amax) : 0.f;
+    q_out[(size_t)b32 * 32 + lane] = (signed char)__float2int_rn(v * inv);
+    if (lane == 0) d_out[b32] = d;
+}
+
+// Convert split-NVFP4 (GPU resident: q bytes [rows*(cols/2)] then sc bytes [rows*(cols/16)]) to Fmt::Q8.
+__global__ void ink_nvfp4_split_to_q8(const unsigned char* __restrict__ base, signed char* __restrict__ q_out, float* __restrict__ d_out, int rows, int cols) {
+    const int blocks32 = rows * (cols >> 5);
+    const int b32 = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b32 >= blocks32) return;
+    const int sub = lane >> 4, j = lane & 7, hi = (lane >> 3) & 1;
+    const unsigned char* qb = base + (size_t)b32 * 16;
+    const unsigned char* sb = base + (size_t)rows * (cols >> 1) + (size_t)b32 * 2;
+    const float s = ue4m3(sb[sub]);
+    const unsigned char byte = qb[sub * 8 + j];
+    const int nib = hi ? (byte >> 4) : (byte & 0xf);
+    const float v = fp4_val(nib) * s;
+    const float amax = warp_max(fabsf(v));
+    const float d = amax * (1.f / 127.f);
+    const float inv = d > 0.f ? (127.f / amax) : 0.f;
+    q_out[(size_t)b32 * 32 + lane] = (signed char)__float2int_rn(v * inv);
+    if (lane == 0) d_out[b32] = d;
+}
+
+__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
+    unsigned r;
+    asm("{.reg .f16 l, h; cvt.rn.f16.f32 l, %1; cvt.rn.f16.f32 h, %2; mov.b32 %0, {l, h};}" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+}
+#define INK_MMA_F16(c, a0, a1, b) \
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};" \
+        : "+f"((c)[0]), "+f"((c)[1]), "+f"((c)[2]), "+f"((c)[3]) : "r"(a0), "r"(a1), "r"(b))
+#define INK_LDSM_X4(r, addr, trans) \
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4" trans ".shared.b16 {%0,%1,%2,%3}, [%4];" \
+                 : "=r"((r)[0]), "=r"((r)[1]), "=r"((r)[2]), "=r"((r)[3]) : "r"(addr))
+
+// FP16 Tensor-Core FlashAttention-2 for Inkling batched prefill (sm_75+): one block per (head, 64 queries),
+// 4 warps x 16 query rows, 32-key tiles, online softmax in base-2 with Inkling relative bias, SWA, sink logit 0, and gate.
+__global__ void __launch_bounds__(128) ink_attn_online(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sinks,
+    const float* __restrict__ rel_bias, const unsigned short* __restrict__ kc, const unsigned short* __restrict__ vc,
+    const float* __restrict__ gate, float* __restrict__ out, const int* __restrict__ posp,
+    int cap, int window, int extent, int n_rel, int kvdim, int group, float scale, int nb) {
+    const int HD = 128, BQ = 64, BK = 32, LDW = HD / 2 + 4;
+    const float LOG2E = 1.4426950408889634f;
+    const float NEG_INF = -1.0e30f;
+    __shared__ __align__(16) unsigned sm[2 * BK * LDW];
+    __shared__ float r_sh[BQ * 16];
+    __shared__ float sink_sh[BQ];
+
+    unsigned* Ks = sm;
+    unsigned* Vs = sm + BK * LDW;
+    const int h = blockIdx.x;
+    const int q0 = (gridDim.y - 1 - blockIdx.y) * BQ;
+    const int kvh = h / group;
+    const int nh = gridDim.x;
+    const int q_dim = nh * HD;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int pos0 = *posp;
+    const int kv_len = pos0 + nb;
+    const float qs = scale * LOG2E;
+
+    // Stage Q (scaled by scale*log2e) into sm, and R (scaled by log2e) + sinks (scaled by log2e)
+    for (int idx = tid; idx < BQ * HD / 4; idx += 128) {
+        int rr = idx / (HD / 4), c4 = idx % (HD / 4);
+        float4 v = (q0 + rr < nb) ? *reinterpret_cast<const float4*>(q + (size_t)(q0 + rr) * q_dim + h * HD + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<uint2*>(sm + rr * LDW + 2 * c4) = make_uint2(pack_h2(v.x * qs, v.y * qs), pack_h2(v.z * qs, v.w * qs));
+    }
+    for (int idx = tid; idx < BQ * 16; idx += 128) {
+        int rr = idx >> 4, c = idx & 15;
+        r_sh[idx] = (q0 + rr < nb && c < n_rel) ? r[(size_t)(q0 + rr) * nh * n_rel + h * n_rel + c] * LOG2E : 0.f;
+    }
+    if (tid < BQ) {
+        sink_sh[tid] = (q0 + tid < nb) ? sinks[(size_t)(q0 + tid) * nh + h] * LOG2E : 0.f;
+    }
+    __syncthreads();
+
+    unsigned qf[HD / 8][2];
+    {
+        int m = lane >> 3;
+        unsigned base = (unsigned)__cvta_generic_to_shared(sm + (16 * warp + (lane & 7) + 8 * (m & 1)) * LDW + 4 * (m >> 1));
+        #pragma unroll
+        for (int k = 0; k < HD / 16; k++) {
+            unsigned rx[4];
+            INK_LDSM_X4(rx, base + 32 * k, "");
+            qf[2 * k][0] = rx[0]; qf[2 * k][1] = rx[1]; qf[2 * k + 1][0] = rx[2]; qf[2 * k + 1][1] = rx[3];
+        }
+    }
+
+    float o[HD / 8][4];
+    #pragma unroll
+    for (int d = 0; d < HD / 8; d++) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.f;
+    float m_lo = 0.f, m_hi = 0.f; // sink logit = 0
+    float l[4] = {1.f, 1.f, 1.f, 1.f}; // exp2(0 - 0) for sink
+    const int r_lo_local = 16 * warp + (lane >> 2), r_hi_local = r_lo_local + 8;
+    const int p_lo = pos0 + q0 + r_lo_local, p_hi = pos0 + q0 + r_hi_local;
+    const int warp_last = pos0 + q0 + 16 * warp + 15;
+    const int kmax = min(kv_len, pos0 + q0 + BQ);
+    int t_min = 0;
+    if (window > 0 && pos0 + q0 - window + 1 > t_min) t_min = pos0 + q0 - window + 1;
+    if (kmax - cap > t_min) t_min = kmax - cap;
+    const float sink_lo = sink_sh[r_lo_local], sink_hi = sink_sh[r_hi_local];
+    const float* rr_lo = r_sh + r_lo_local * 16;
+    const float* rr_hi = r_sh + r_hi_local * 16;
+
+    unsigned kaddr = (unsigned)__cvta_generic_to_shared(Ks + (lane & 7) * LDW + 4 * (lane >> 3));
+    unsigned vaddr = (unsigned)__cvta_generic_to_shared(Vs + lane * LDW);
+
+    for (int t0 = t_min; t0 < kmax; t0 += BK) {
+        __syncthreads();
+        for (int idx = tid; idx < BK * HD / 4; idx += 128) {
+            int rr = idx / (HD / 4), c4 = idx % (HD / 4), kp = t0 + rr;
+            uint2 k4 = make_uint2(0u, 0u), v4 = k4;
+            if (kp < kv_len) {
+                size_t row = (size_t)(kp % cap) * kvdim + kvh * HD + 4 * c4;
+                k4 = *reinterpret_cast<const uint2*>(kc + row);
+                v4 = *reinterpret_cast<const uint2*>(vc + row);
+            }
+            *reinterpret_cast<uint2*>(Ks + rr * LDW + 2 * c4) = k4;
+            *reinterpret_cast<uint2*>(Vs + rr * LDW + 2 * c4) = v4;
+        }
+        __syncthreads();
+        if (t0 > warp_last) continue;
+
+        float s[BK / 8][4];
+        #pragma unroll
+        for (int j = 0; j < BK / 8; j++) {
+            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+            #pragma unroll
+            for (int k = 0; k < HD / 32; k++) {
+                unsigned b[4];
+                INK_LDSM_X4(b, kaddr + (8 * j * LDW + 16 * k) * 4, "");
+                #pragma unroll
+                for (int qq = 0; qq < 4; qq++) INK_MMA_F16(s[j], qf[4 * k + qq][0], qf[4 * k + qq][1], b[qq]);
+            }
+        }
+        float mx_lo = NEG_INF, mx_hi = NEG_INF;
+        #pragma unroll
+        for (int j = 0; j < BK / 8; j++) {
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                int kp = t0 + 8 * j + 2 * (lane & 3) + e;
+                int d_lo = p_lo - kp, d_hi = p_hi - kp;
+                if (d_lo < 0 || kp >= kv_len || (window > 0 && d_lo >= window) || d_lo >= cap) {
+                    s[j][e] = NEG_INF;
+                } else {
+                    float bi = 0.f;
+                    if (d_lo < extent) {
+                        const float* rb = rel_bias + (size_t)d_lo * n_rel;
+                        for (int c = 0; c < n_rel; c++) bi += rb[c] * rr_lo[c];
+                    }
+                    s[j][e] += bi - sink_lo;
+                }
+                if (d_hi < 0 || kp >= kv_len || (window > 0 && d_hi >= window) || d_hi >= cap) {
+                    s[j][2 + e] = NEG_INF;
+                } else {
+                    float bi = 0.f;
+                    if (d_hi < extent) {
+                        const float* rb = rel_bias + (size_t)d_hi * n_rel;
+                        for (int c = 0; c < n_rel; c++) bi += rb[c] * rr_hi[c];
+                    }
+                    s[j][2 + e] += bi - sink_hi;
+                }
+                mx_lo = fmaxf(mx_lo, s[j][e]);
+                mx_hi = fmaxf(mx_hi, s[j][2 + e]);
+            }
+        }
+        #pragma unroll
+        for (int x = 1; x < 4; x <<= 1) {
+            mx_lo = fmaxf(mx_lo, __shfl_xor_sync(0xffffffff, mx_lo, x));
+            mx_hi = fmaxf(mx_hi, __shfl_xor_sync(0xffffffff, mx_hi, x));
+        }
+        float mn_lo = fmaxf(m_lo, mx_lo), mn_hi = fmaxf(m_hi, mx_hi);
+        float a_lo = exp2f(m_lo - mn_lo), a_hi = exp2f(m_hi - mn_hi);
+        m_lo = mn_lo; m_hi = mn_hi;
+        unsigned pf[BK / 8][2];
+        #pragma unroll
+        for (int j = 0; j < BK / 8; j++) {
+            pf[j][0] = pack_h2(exp2f(s[j][0] - mn_lo), exp2f(s[j][1] - mn_lo));
+            pf[j][1] = pack_h2(exp2f(s[j][2] - mn_hi), exp2f(s[j][3] - mn_hi));
+        }
+        l[0] *= a_lo; l[1] *= a_lo; l[2] *= a_hi; l[3] *= a_hi;
+        #pragma unroll
+        for (int j = 0; j < BK / 8; j++) INK_MMA_F16(l, pf[j][0], pf[j][1], 0x3C003C00u);
+        #pragma unroll
+        for (int d = 0; d < HD / 8; d++) {
+            o[d][0] *= a_lo; o[d][1] *= a_lo; o[d][2] *= a_hi; o[d][3] *= a_hi;
+            unsigned b[4];
+            INK_LDSM_X4(b, vaddr + 16 * d, ".trans");
+            #pragma unroll
+            for (int j = 0; j < BK / 8; j++) INK_MMA_F16(o[d], pf[j][0], pf[j][1], b[j]);
+        }
+    }
+    const int r_lo = q0 + r_lo_local, r_hi = q0 + r_hi_local;
+    const float i_lo = 1.f / l[0], i_hi = 1.f / l[2];
+    #pragma unroll
+    for (int d = 0; d < HD / 8; d++) {
+        int col = h * HD + 8 * d + 2 * (lane & 3);
+        if (r_lo < nb) {
+            float2 g2 = *reinterpret_cast<const float2*>(gate + (size_t)r_lo * q_dim + col);
+            *reinterpret_cast<float2*>(out + (size_t)r_lo * q_dim + col) = make_float2(o[d][0] * i_lo * sigm(g2.x), o[d][1] * i_lo * sigm(g2.y));
+        }
+        if (r_hi < nb) {
+            float2 g2 = *reinterpret_cast<const float2*>(gate + (size_t)r_hi * q_dim + col);
+            *reinterpret_cast<float2*>(out + (size_t)r_hi * q_dim + col) = make_float2(o[d][2] * i_hi * sigm(g2.x), o[d][3] * i_hi * sigm(g2.y));
+        }
+    }
+}
+
+// Convert raw GGUF Q8_0 (34 bytes per 32 values: f16 d + 32 i8) to split Fmt::Q8 (32 i8 + f32 d).
+__global__ void ink_q80_to_q8(const unsigned char* __restrict__ raw, signed char* __restrict__ q_out, float* __restrict__ d_out, int blocks32) {
+    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= blocks32) return;
+    const unsigned char* blk = raw + (size_t)b * 34;
+    q_out[(size_t)b * 32 + lane] = (signed char)blk[2 + lane];
+    if (lane == 0) {
+        unsigned short h = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+        d_out[b] = h2f(h);
+    }
+}
+
+// Batched SITU activation in f32: gu[m, 2*ff] * scale -> h[m, ff]
+__global__ void ink_situ_f32(const float* __restrict__ gu, float* __restrict__ h, int ff, int m, float scale, float beta, float lb) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = m * ff;
+    if (i >= total) return;
+    const int t = i / ff, r = i % ff;
+    const float g = gu[(size_t)t * (2 * ff) + r] * scale;
+    const float u = gu[(size_t)t * (2 * ff) + ff + r] * scale;
+    h[i] = beta * tanhf(g / beta) * sigm(g) * lb * tanhf(u / lb);
+}
+
+// Scatter-accumulate expert down outputs into mo[idx[t]] with weight wts[t] * scale
+__global__ void ink_moe_scatter_scale(float* __restrict__ dst, const float* __restrict__ src, const int* __restrict__ idx, const float* __restrict__ wts, float scale, int dim) {
+    const int t = blockIdx.x;
+    const int tok = idx[t];
+    const float w = wts[t] * scale;
+    float* d = dst + (size_t)tok * dim;
+    const float* s = src + (size_t)t * dim;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) d[i] += w * s[i];
+}
+
+__global__ void ink_zero(float* __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = 0.f;
+}
 }
 "#;
 
@@ -871,6 +1138,13 @@ struct InkKernels {
     await_: Ptr,
     group: Ptr,
     moe_gu_g: Ptr,
+    nvfp4_raw_to_q8: Ptr,
+    nvfp4_split_to_q8: Ptr,
+    q80_to_q8: Ptr,
+    situ_f32: Ptr,
+    moe_scatter_scale: Ptr,
+    attn_online: Ptr,
+    zero_f32: Ptr,
 }
 
 impl InkKernels {
@@ -957,6 +1231,13 @@ impl InkKernels {
                 await_: get("ink_await")?,
                 group: get("ink_group")?,
                 moe_gu_g: get("ink_moe_gu_g")?,
+                nvfp4_raw_to_q8: get("ink_nvfp4_raw_to_q8")?,
+                nvfp4_split_to_q8: get("ink_nvfp4_split_to_q8")?,
+                q80_to_q8: get("ink_q80_to_q8")?,
+                situ_f32: get("ink_situ_f32")?,
+                moe_scatter_scale: get("ink_moe_scatter_scale")?,
+                attn_online: get("ink_attn_online")?,
+                zero_f32: get("ink_zero")?,
             })
         }
     }
@@ -1075,17 +1356,84 @@ struct Hops {
     err: MappedBuf,
 }
 
+/// Double-buffered pinned staging + async copy stream + Q8 conversion scratch for GPU batched MoE prefill.
+struct MoEBatchStage {
+    pinned: [*mut u8; 2],
+    scratch: [DeviceBuf; 2],
+    copy_stream: Ptr,
+    copy_done: [Ptr; 2],
+    comp_done: [Ptr; 2],
+    next: usize,
+    conv_q: DeviceBuf,
+    conv_d: DeviceBuf,
+    idx: DeviceBuf,
+}
+
+impl MoEBatchStage {
+    fn new(c: &Cfg, cpu: &Inkling<'_>, nb: usize) -> Result<MoEBatchStage, String> {
+        let a = api()?;
+        let mut max_bytes = 0usize;
+        for il in 0..c.n_layers {
+            let (gu, dn) = cpu.expert_mats(il, 0);
+            max_bytes = max_bytes.max(gu.data.len() + dn.data.len());
+        }
+        let scratch_bytes = max_bytes.next_multiple_of(256).max(256);
+        let mut pinned = [std::ptr::null_mut::<u8>(); 2];
+        let mut copy_done = [std::ptr::null_mut::<c_void>(); 2];
+        let mut comp_done = [std::ptr::null_mut::<c_void>(); 2];
+        let mut copy_stream: Ptr = std::ptr::null_mut();
+        a.check(unsafe { (a.f.cuStreamCreate)(&mut copy_stream, 1) }, "ink copy stream")?;
+        for i in 0..2 {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            a.check(unsafe { (a.f.cuMemAllocHost_v2)(&mut p, scratch_bytes) }, "ink pinned staging")?;
+            pinned[i] = p as *mut u8;
+            a.check(unsafe { (a.f.cuEventCreate)(&mut copy_done[i], 2) }, "ink copy event")?;
+            a.check(unsafe { (a.f.cuEventCreate)(&mut comp_done[i], 2) }, "ink comp event")?;
+        }
+        let scratch = [DeviceBuf::alloc(scratch_bytes)?, DeviceBuf::alloc(scratch_bytes)?];
+        let max_elems = (2 * c.ff_exp * c.dim).max(c.dim * c.ff_exp);
+        let conv_q = DeviceBuf::alloc(max_elems)?;
+        let conv_d = DeviceBuf::alloc(4 * (max_elems / 32))?;
+        let idx = DeviceBuf::alloc(8 * nb * c.k)?;
+        Ok(MoEBatchStage { pinned, scratch, copy_stream, copy_done, comp_done, next: 0, conv_q, conv_d, idx })
+    }
+}
+
+impl Drop for MoEBatchStage {
+    fn drop(&mut self) {
+        if let Ok(a) = api() {
+            for i in 0..2 {
+                if !self.pinned[i].is_null() {
+                    unsafe { (a.f.cuMemFreeHost)(self.pinned[i] as *mut c_void) };
+                }
+                if !self.copy_done[i].is_null() {
+                    unsafe { (a.f.cuEventDestroy_v2)(self.copy_done[i]) };
+                }
+                if !self.comp_done[i].is_null() {
+                    unsafe { (a.f.cuEventDestroy_v2)(self.comp_done[i]) };
+                }
+            }
+            if !self.copy_stream.is_null() {
+                unsafe { (a.f.cuStreamDestroy_v2)(self.copy_stream) };
+            }
+        }
+    }
+}
+
 pub struct GpuInkling<'a> {
     /// the hand-offs' buffers (None: GHOST_INFER_INK_SYNC_HOPS=1, a graph between hand-offs and copies at each)
     hops: Option<Hops>,
+    /// batched GPU MoE prefill staging (None: GHOST_INFER_INK_CPU_PREFILL=1)
+    stage: Option<MoEBatchStage>,
     /// per layer, how often each expert was picked lately (partly resident layers: what to keep on the GPU)
     heat: Vec<Vec<f32>>,
     pub swaps: usize,
     /// the hand-off now in the token, and tokens stepped so far (the hand-offs' numbers)
     hop: i32,
     steps: i32,
-    /// a prompt batch's work buffers (swapped with `w` while one runs) and the tokens in the pass now
+    /// a prompt batch's work buffers (swapped with `w` while one runs), its max chunk size, and the tokens in the pass now
     wb: Option<Work>,
+    prefill_b: usize,
     nb: usize,
     cpu: Inkling<'a>,
     c: Cfg,
@@ -1102,9 +1450,12 @@ pub struct GpuInkling<'a> {
     /// per slot: K and V caches (f16), rows (n_swa for sliding-window slots, ctx for full ones), and the conv state
     kv: Vec<(DeviceBuf, DeviceBuf, usize)>,
     conv: DeviceBuf,
+    snapshots: Vec<(usize, Vec<u8>)>,
     w: Work,
     pub ctx: usize,
     pub pos: usize,
+    /// Furthest position written to the SWA ring buffer since the last `reset()`.
+    swa_hwm: usize,
     pub gpu_expert_layers: Vec<usize>,
     pub trace: Option<Vec<(String, Vec<f32>)>>,
     /// seconds: waiting for the GPU before a CPU-expert layer (its queued work), the CPU experts
@@ -1240,7 +1591,7 @@ fn fuse_projections(l: &mut GLayer) -> Result<(), String> {
 }
 
 /// Prompt tokens a GPU pass takes at most.
-const PREFILL_B: usize = 128;
+const PREFILL_B: usize = 2048;
 /// Rows the depth states take in the pool: the prelude's block and output, each pass's blocks and output, the tail's block
 const POOL_ROWS: usize = 12;
 
@@ -1248,6 +1599,8 @@ const POOL_ROWS: usize = 12;
 fn alloc_work(c: &Cfg, ctx: usize, nb: usize, logits_rows: usize) -> Result<Work, String> {
     let f = |n: usize| DeviceBuf::alloc(4 * n);
     let (d, kvd) = (c.dim, c.n_kv * c.dh);
+    // For nb > 1 with GPU batched MoE, per-token k*nb gu/hq/hd/grp scratch is unused unless CPU prefill is forced.
+    let moe_nb = if nb > 1 && std::env::var_os("GHOST_INFER_INK_CPU_PREFILL").is_none() { 1 } else { nb };
     Ok(Work {
         x: f(d * nb)?,
         inp: f(3 * d * nb)?,
@@ -1273,23 +1626,23 @@ fn alloc_work(c: &Cfg, ctx: usize, nb: usize, logits_rows: usize) -> Result<Work
         logits_e: f(c.n_exp * nb)?,
         picks: f(c.k * nb)?,
         weights: f(c.k * nb)?,
-        xq: DeviceBuf::alloc(d * nb)?,
-        aq: DeviceBuf::alloc(4096 * nb)?,
-        ad: f(128 * nb)?,
-        xd: f(d / 32 * nb)?,
-        gu: f(c.k * 2 * c.ff_exp * nb)?,
-        hq: DeviceBuf::alloc(c.k * c.ff_exp * nb)?,
-        hd: f(c.k * c.ff_exp / 32 * nb)?,
+        xq: DeviceBuf::alloc(d * moe_nb)?,
+        aq: DeviceBuf::alloc(4096 * moe_nb)?,
+        ad: f(128 * moe_nb)?,
+        xd: f(d / 32 * moe_nb)?,
+        gu: f(c.k * 2 * c.ff_exp * moe_nb)?,
+        hq: DeviceBuf::alloc(c.k * c.ff_exp * moe_nb)?,
+        hd: f(c.k * c.ff_exp / 32 * moe_nb)?,
         mo: f(d * nb)?,
         mo2: f(d * nb)?,
-        mcpu: f(d * nb)?,
-        grp: f(2 * c.n_exp + c.k * nb)?,
+        mcpu: f(d * moe_nb)?,
+        grp: f(2 * c.n_exp + c.k * moe_nb)?,
         msgs: f(4 * d * nb)?,
         cg: f(2 * d)?,
         c64: f(256 * nb)?,
         cgain: f(d)?,
         cforget: f(d)?,
-        scr: f(c.n_head * ctx * nb.min(8))?,
+        scr: f(if nb > 1 { 1 } else { c.n_head * ctx })?,
         pos: DeviceBuf::alloc(8)?, // the position, and the step count (hand-off numbers)
         pool: f(POOL_ROWS * d * nb)?,
         logits: f(logits_rows)?,
@@ -1424,13 +1777,46 @@ impl<'a> GpuInkling<'a> {
             }
         }
 
-        // caches: sliding-window slots hold the window, full ones the context
+        // Choose the largest prefill chunk in [2048, 1024, 512, 256, 128] (capped by ctx) that does not cost
+        // any full GPU expert layer compared to the 128-token baseline, so batched prefill never slows decode.
         let n_slots = c.n_slots();
         let kvd = c.n_kv * c.dh;
         let slot_layer = |s: usize| if s < c.n_layers { s } else { c.loop_start + (s - c.n_layers) % (c.loop_end - c.loop_start) };
+        let free_before_kv = free_vram()?;
+        let prefill_b = if let Ok(v) = std::env::var("GHOST_INFER_INK_PREFILL_B") {
+            v.parse::<usize>().unwrap_or(PREFILL_B).clamp(1, PREFILL_B)
+        } else {
+            let reserve = std::env::var("GHOST_INFER_INK_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(128usize) << 20;
+            let layer_bytes = (c.loop_start..c.loop_end)
+                .filter_map(|i| Some(g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight"))?.n_bytes + g.tensor(&format!("blk.{i}.ffn_down_exps.weight"))?.n_bytes))
+                .next()
+                .unwrap_or(546 << 20)
+                .max(1);
+            let max_exp = (0..c.n_layers)
+                .map(|il| { let (gu, dn) = cpu.expert_mats(il, 0); gu.data.len() + dn.data.len() })
+                .max()
+                .unwrap_or(0)
+                .next_multiple_of(256);
+            let stage_fixed = 2 * max_exp + 2 * c.ff_exp * c.dim + 4 * (2 * c.ff_exp * c.dim / 32);
+            let per_tok_work = 4 * (34 * c.dim + 3 * c.n_head * c.dh + 4 * kvd + c.n_head * (c.n_rel + 1) + 2 * c.n_kv * c.conv + c.n_exp + 2 * c.k + 256) + 4096 + 1024 + 8 * c.k;
+            let budget = |nb: usize| -> usize {
+                let kv_b: usize = (0..n_slots).map(|s| {
+                    let cap = if c.swa[slot_layer(s)] { (c.n_swa + nb).min(ctx) } else { ctx };
+                    4 * cap * kvd
+                }).sum();
+                kv_b + nb * per_tok_work + stage_fixed
+            };
+            let base_layers = (free_before_kv.saturating_sub(budget(128) + reserve) / layer_bytes).min(c.n_layers);
+            [2048usize, 1024, 512, 256, 128]
+                .into_iter()
+                .find(|&nb| nb <= ctx.max(128) && (free_before_kv.saturating_sub(budget(nb) + reserve) / layer_bytes).min(c.n_layers) >= base_layers)
+                .unwrap_or(128)
+        };
+        eprintln!("[prefill batch: {prefill_b} tokens]");
+        // caches: sliding-window slots hold the window, full ones the context
         let mut kv = Vec::with_capacity(n_slots);
         for s in 0..n_slots {
-            let cap = if c.swa[slot_layer(s)] { (c.n_swa + PREFILL_B).min(ctx) } else { ctx };
+            let cap = if c.swa[slot_layer(s)] { (c.n_swa + prefill_b).min(ctx) } else { ctx };
             kv.push((DeviceBuf::alloc(2 * cap * kvd)?, DeviceBuf::alloc(2 * cap * kvd)?, cap));
         }
         let conv_floats = (2 * kvd + 2 * c.dim) * (c.conv - 1);
@@ -1439,14 +1825,22 @@ impl<'a> GpuInkling<'a> {
         zero(&conv)?;
         let w = alloc_work(&c, ctx, 1, cpu_output_rows(g)?)?;
         // a prompt batch's buffers (GHOST_INFER_INK_PREFILL=0: prompts token by token)
-        let wb = if std::env::var("GHOST_INFER_INK_PREFILL").is_ok_and(|v| v == "0") { None } else { Some(alloc_work(&c, ctx, PREFILL_B, cpu_output_rows(g)?)?) };
+        let wb = if std::env::var("GHOST_INFER_INK_PREFILL").is_ok_and(|v| v == "0") { None } else { Some(alloc_work(&c, ctx, prefill_b, cpu_output_rows(g)?)?) };
         eprintln!("[vram free after caches and work buffers: {} MB]", free_vram()? >> 20);
         let hops = if std::env::var_os("GHOST_INFER_INK_SYNC_HOPS").is_some() {
             None
         } else {
             Some(Hops { up: MappedBuf::alloc(4 * (c.dim + 2 * c.k))?, down: MappedBuf::alloc(4 * c.dim)?, flag: MappedBuf::alloc(4)?, ack: MappedBuf::alloc(4)?, err: MappedBuf::alloc(4)? })
         };
-        let s = GpuSession::new_one_row(&cfg, 32)?;
+        let mut s = GpuSession::new_one_row(&cfg, 32)?;
+        let stage = if wb.is_some() && std::env::var_os("GHOST_INFER_INK_CPU_PREFILL").is_none() {
+            s.xq = DeviceBuf::alloc(prefill_b * 4096)?;
+            s.xd = DeviceBuf::alloc(4 * prefill_b * 128)?;
+            s.xsum = DeviceBuf::alloc(4 * prefill_b * 128)?;
+            Some(MoEBatchStage::new(&c, &cpu, prefill_b)?)
+        } else {
+            None
+        };
         let mm = GpuModel {
             cfg,
             k,
@@ -1467,7 +1861,7 @@ impl<'a> GpuInkling<'a> {
             _fold_signs: Vec::new(),
             _weights: None,
         };
-        let mut m = GpuInkling { cpu, c, mm, s, ik, layers, loops, tok_norm, output, output_norm, output_res_q, kv, conv, w, wb, nb: 1, hops, heat: Vec::new(), swaps: 0, hop: 0, steps: 0, ctx, pos: 0, gpu_expert_layers: Vec::new(), trace: None, prof: [0.0; 2], hostprof: [0.0; 4], prof_layer: vec![(0.0, 0); 24], sc: Default::default(), kprof: std::env::var_os("GHOST_INFER_INK_KPROF").map(|_| Default::default()), graphs: Vec::new(), graphs_b: Vec::new(), gmode: 0, seg: 0, kev: Default::default(), segtime: std::env::var_os("GHOST_INFER_INK_SEGTIME").map(|_| Vec::new()), counts: None };
+        let mut m = GpuInkling { cpu, c, mm, s, ik, layers, loops, tok_norm, output, output_norm, output_res_q, kv, conv, snapshots: Vec::new(), w, wb, prefill_b, nb: 1, hops, stage, heat: Vec::new(), swaps: 0, hop: 0, steps: 0, ctx, pos: 0, swa_hwm: 0, gpu_expert_layers: Vec::new(), trace: None, prof: [0.0; 2], hostprof: [0.0; 4], prof_layer: vec![(0.0, 0); 24], sc: Default::default(), kprof: std::env::var_os("GHOST_INFER_INK_KPROF").map(|_| Default::default()), graphs: Vec::new(), graphs_b: Vec::new(), gmode: 0, seg: 0, kev: Default::default(), segtime: std::env::var_os("GHOST_INFER_INK_SEGTIME").map(|_| Vec::new()), counts: None };
         if std::env::var_os("GHOST_INFER_INK_COUNT").is_some() {
             m.counts = Some(vec![vec![0; m.c.n_exp]; m.c.n_layers]);
         }
@@ -1721,10 +2115,16 @@ impl<'a> GpuInkling<'a> {
         Ok(())
     }
 
-    /// `mms` for the pass's tokens (rows of the inputs and outputs): plain Q8 through ink_mm_q8, the rest a token
-    /// at a time.
+    /// `mms` for the pass's tokens (rows of the inputs and outputs): for nb >= TILED_MIN_BATCH uses cuda.rs's
+    /// Tensor-Core INT8 GEMM (`matmul_mma`); otherwise plain Q8 through ink_mm_q8, the rest a token at a time.
     fn mms_batch(&self, jobs: &[(&GpuMatrix, u64, u64)]) -> Result<(), String> {
         let nb = self.nb;
+        if nb >= TILED_MIN_BATCH && self.stage.is_some() {
+            for &(m, x, out) in jobs {
+                self.timed(0, || self.mm.matmul_one(m, x, out, nb, false, &self.s))?;
+            }
+            return Ok(());
+        }
         let mut quantised = 0u64;
         for &(m, x, out) in jobs {
             if m.fmt == Fmt::Q8 && m.fold.is_none() && m.cols <= 4096 && m.cols % 256 == 0 {
@@ -1982,7 +2382,7 @@ impl<'a> GpuInkling<'a> {
         }
         let w = &self.w;
         match &l.fused {
-            Some((fm, rows)) => {
+            Some((fm, rows)) if !(nb >= TILED_MIN_BATCH && self.stage.is_some()) => {
                 // k and v in the stack only while one input feeds all three (not after a loop pass's controls)
                 let n = if rows.len() == 6 && inputs[1] == inputs[0] && inputs[2] == inputs[0] { 6 } else { 4 };
                 let outs = [w.q.ptr, w.r.ptr, w.sinks.ptr, w.gate.ptr, w.kraw.ptr, w.vraw.ptr];
@@ -1991,7 +2391,7 @@ impl<'a> GpuInkling<'a> {
                     self.mms(&[(&l.wk, inputs[1], w.kraw.ptr), (&l.wv, inputs[2], w.vraw.ptr)])?;
                 }
             }
-            None => self.mms(&[(&l.wq, inputs[0], w.q.ptr), (&l.rel, inputs[0], w.r.ptr), (&l.sink, inputs[0], w.sinks.ptr), (&l.wgate, inputs[0], w.gate.ptr), (&l.wk, inputs[1], w.kraw.ptr), (&l.wv, inputs[2], w.vraw.ptr)])?,
+            _ => self.mms(&[(&l.wq, inputs[0], w.q.ptr), (&l.rel, inputs[0], w.r.ptr), (&l.sink, inputs[0], w.sinks.ptr), (&l.wgate, inputs[0], w.gate.ptr), (&l.wk, inputs[1], w.kraw.ptr), (&l.wv, inputs[2], w.vraw.ptr)])?,
         }
         let (mut kdyn, mut vdyn) = (0, 0);
         if let (Some(kp), Some(vp)) = (&l.k_proj, &l.v_proj) {
@@ -2013,6 +2413,32 @@ impl<'a> GpuInkling<'a> {
         let (kc, vc, cap) = (&self.kv[slot].0, &self.kv[slot].1, self.kv[slot].2);
         self.elem(self.ik.store_kv, &[Arg::P(w.k.ptr), Arg::P(w.v.ptr), Arg::P(kc.ptr), Arg::P(vc.ptr), Arg::P(w.pos.ptr), Arg::I(cap as i32), Arg::I(kvd as i32), Arg::I(nb as i32)], kvd * nb)?;
         let (window, extent) = if l.swa { (c.n_swa, c.n_swa) } else { (0, c.rel_extent) };
+        if nb > 1 {
+            self.launch(
+                self.ik.attn_online,
+                (c.n_head as u32, nb.div_ceil(64) as u32),
+                128,
+                &[
+                    Arg::P(w.q.ptr),
+                    Arg::P(w.r.ptr),
+                    Arg::P(w.sinks.ptr),
+                    Arg::P(l.rel_bias.ptr),
+                    Arg::P(kc.ptr),
+                    Arg::P(vc.ptr),
+                    Arg::P(w.gate.ptr),
+                    Arg::P(w.att.ptr),
+                    Arg::P(w.pos.ptr),
+                    Arg::I(cap as i32),
+                    Arg::I(window as i32),
+                    Arg::I(extent as i32),
+                    Arg::I(c.n_rel as i32),
+                    Arg::I(kvd as i32),
+                    Arg::I((c.n_head / c.n_kv) as i32),
+                    Arg::F(1.0 / (c.dh as f32).sqrt()),
+                    Arg::I(nb as i32),
+                ],
+            )?;
+        } else {
         // queries 8 at a time (the scores' scratch holds 8)
         for b0 in (0..nb).step_by(8) {
         self.launch(
@@ -2042,6 +2468,7 @@ impl<'a> GpuInkling<'a> {
             ],
         )?;
         }
+        }
         self.mms(&[(&l.wo, w.att.ptr, w.a.ptr)])?;
         self.conv(w.a.ptr, l.post_conv.ptr, 0, slot, 2 * kvd, w.a2.ptr, d)?;
         let a2 = self.w.a2.ptr;
@@ -2068,6 +2495,9 @@ impl<'a> GpuInkling<'a> {
             f = w.f2.ptr;
         }
         self.rms(f, l.ffn_norm.ptr, w.fnorm.ptr, 1, d, c.eps)?;
+        if nb > 1 && self.trace.is_none() && self.stage.is_some() {
+            self.moe_batch_gpu(il, nb)?;
+        } else {
         match &l.experts {
             Some(_) => {
                 self.mv_f32(l.router.ptr, w.fnorm.ptr, w.logits_e.ptr, c.n_exp, d)?;
@@ -2218,6 +2648,7 @@ impl<'a> GpuInkling<'a> {
                 self.seg_begin()?;
             }
         }
+        }
         let (l, w) = (&self.layers[il], &self.w);
         self.conv(w.mo.ptr, l.ffn_conv.ptr, 0, slot, 2 * kvd + d, w.mo2.ptr, d)?;
         let mo2 = w.mo2.ptr;
@@ -2228,6 +2659,211 @@ impl<'a> GpuInkling<'a> {
         Ok(())
     }
 
+    /// Batched GPU MoE for prompt prefill (nb > 1): routes all tokens on GPU, groups by expert, streams
+    /// non-resident experts from RAM through double-buffered pinned DMA, converts each expert's weights to
+    /// Fmt::Q8 on GPU, and runs Tensor-Core INT8 GEMM (`self.mm.matmul_one`) per expert.
+    fn moe_batch_gpu(&mut self, il: usize, nb: usize) -> Result<(), String> {
+        let a = api()?;
+        let c = self.c.clone();
+        let (d, ff, ne, k) = (c.dim, c.ff_exp, c.n_exp, c.k);
+        let (router_p, bias_p, fnorm_p, logits_e_p, picks_p, weights_p, mo_p) = (
+            self.layers[il].router.ptr,
+            self.layers[il].bias.ptr,
+            self.w.fnorm.ptr,
+            self.w.logits_e.ptr,
+            self.w.picks.ptr,
+            self.w.weights.ptr,
+            self.w.mo.ptr,
+        );
+        self.mv_f32(router_p, fnorm_p, logits_e_p, ne, d)?;
+        self.launch(
+            self.ik.topk,
+            (nb as u32, 1),
+            ne.next_multiple_of(32) as u32,
+            &[Arg::P(logits_e_p), Arg::P(bias_p), Arg::I(ne as i32), Arg::I(k as i32), Arg::F(c.exp_scale), Arg::P(picks_p), Arg::P(weights_p)],
+        )?;
+        let mut picks = vec![0i32; nb * k];
+        let mut wts = vec![0f32; nb * k];
+        self.mm.k.d2h(&mut picks, picks_p)?;
+        self.mm.k.d2h(&mut wts, weights_p)?;
+        let mut lists: Vec<Vec<(i32, f32)>> = vec![Vec::new(); ne];
+        for (i, (&e, &w)) in picks.iter().zip(&wts).enumerate() {
+            let eu = e as usize;
+            self.heat[il][eu] += 1.0;
+            lists[eu].push(((i / k) as i32, w));
+        }
+        let mut tab: Vec<u8> = Vec::with_capacity(nb * k * 8);
+        let mut offs = Vec::with_capacity(ne);
+        for list in &lists {
+            offs.push(tab.len() / 4);
+            tab.extend(list.iter().flat_map(|(t, _)| t.to_le_bytes()));
+        }
+        let w_base = tab.len() / 4;
+        for list in &lists {
+            tab.extend(list.iter().flat_map(|(_, w)| w.to_le_bytes()));
+        }
+        let (idx_base, conv_q, conv_d) = {
+            let st = self.stage.as_ref().unwrap();
+            (st.idx.ptr, st.conv_q.ptr, st.conv_d.ptr)
+        };
+        // Reuse attention work buffers (dead during MoE): inp (3*d*nb) -> x_g, gu_out, dn_out; inpc (3*d*nb) -> h_out
+        let row_bytes = (4 * nb * d) as u64;
+        let x_g = self.w.inp.ptr;
+        let gu_out = self.w.inp.ptr + row_bytes;
+        let dn_out = self.w.inp.ptr + 2 * row_bytes;
+        let h_out = self.w.inpc.ptr;
+        self.mm.k.h2d(idx_base, &tab)?;
+        self.elem(self.ik.zero_f32, &[Arg::P(mo_p), Arg::I((nb * d) as i32)], nb * d)?;
+
+        let stream = self.mm.k.stream;
+        let copy_stream = self.stage.as_ref().unwrap().copy_stream;
+        let gu_blocks = (2 * ff * d) / 32;
+        let dn_blocks = (d * ff) / 32;
+
+        // Partition active experts into GPU-resident (no PCIe) and CPU-resident (streamed with 1-ahead overlap)
+        let mut active: Vec<(usize, usize, Option<(u64, u64)>)> = Vec::new();
+        for (e, list) in lists.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let res = self.layers[il].experts.as_ref().and_then(|ex| {
+                if ex.gu_iq3.is_none() && ex.slots[e] >= 0 {
+                    let s = ex.slots[e] as usize;
+                    Some((ex.gu.ptr + (s * ex.gu_bytes) as u64, ex.down.ptr + (s * ex.down_bytes) as u64))
+                } else {
+                    None
+                }
+            });
+            active.push((e, list.len(), res));
+        }
+
+        // Helper closure to start async H2D of one CPU-resident expert on copy_stream
+        let start_stage = |cpu: &Inkling<'_>, st: &mut MoEBatchStage, e: usize| -> Result<(usize, GgmlType, GgmlType, u64, u64), String> {
+            let (gu_m, dn_m) = cpu.expert_mats(il, e);
+            let slot_i = st.next;
+            st.next ^= 1;
+            a.check(unsafe { (a.f.cuEventSynchronize)(st.comp_done[slot_i]) }, "ink stage wait")?;
+            let total = gu_m.data.len() + dn_m.data.len();
+            let buf = unsafe { std::slice::from_raw_parts_mut(st.pinned[slot_i], total) };
+            buf[..gu_m.data.len()].copy_from_slice(gu_m.data);
+            buf[gu_m.data.len()..].copy_from_slice(dn_m.data);
+            let dst = st.scratch[slot_i].ptr;
+            a.check(unsafe { (a.f.cuMemcpyHtoDAsync_v2)(dst, st.pinned[slot_i] as *const c_void, total, copy_stream) }, "ink stage h2d")?;
+            a.check(unsafe { (a.f.cuEventRecord)(st.copy_done[slot_i], copy_stream) }, "ink copy record")?;
+            Ok((slot_i, gu_m.ty, dn_m.ty, dst, dst + gu_m.data.len() as u64))
+        };
+
+        // Indices of CPU-resident experts in `active` for 1-ahead prefetching
+        let cpu_indices: Vec<usize> = active.iter().enumerate().filter(|(_, x)| x.2.is_none()).map(|(i, _)| i).collect();
+        let mut cpu_cursor = 0usize;
+        let mut pending: Option<(usize, GgmlType, GgmlType, u64, u64)> = if !cpu_indices.is_empty() {
+            let e0 = active[cpu_indices[0]].0;
+            cpu_cursor = 1;
+            Some(start_stage(&self.cpu, self.stage.as_mut().unwrap(), e0)?)
+        } else {
+            None
+        };
+
+        for &(e, m, resident) in &active {
+            let (gu_scale, dn_scale) = self.cpu.expert_scales(il, e);
+            let (staged_slot, gu_ty, dn_ty, gu_dev, dn_dev) = match resident {
+                Some((gp, dp)) => (None, GgmlType::Nvfp4, GgmlType::Nvfp4, gp, dp),
+                None => {
+                    let (slot_i, gty, dty, gp, dp) = pending.take().unwrap();
+                    let ev_copy = self.stage.as_ref().unwrap().copy_done[slot_i];
+                    a.check(unsafe { (a.f.cuStreamWaitEvent)(stream, ev_copy, 0) }, "ink wait copy")?;
+                    // Kick off next CPU expert DMA on copy_stream while this expert computes on `stream`
+                    if cpu_cursor < cpu_indices.len() {
+                        let e_next = active[cpu_indices[cpu_cursor]].0;
+                        cpu_cursor += 1;
+                        pending = Some(start_stage(&self.cpu, self.stage.as_mut().unwrap(), e_next)?);
+                    }
+                    (Some(slot_i), gty, dty, gp, dp)
+                }
+            };
+
+            // Convert gate_up to Fmt::Q8 in conv_q / conv_d
+            if resident.is_some() {
+                self.launch(self.ik.nvfp4_split_to_q8, (gu_blocks.div_ceil(8) as u32, 1), 256, &[Arg::P(gu_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I((2 * ff) as i32), Arg::I(d as i32)])?;
+            } else {
+                match gu_ty {
+                    GgmlType::Nvfp4 => self.launch(self.ik.nvfp4_raw_to_q8, (gu_blocks.div_ceil(8) as u32, 1), 256, &[Arg::P(gu_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I(gu_blocks as i32)])?,
+                    GgmlType::Q5K => self.mm.k.launch(self.mm.k.q5k_to_q8, (gu_blocks.div_ceil(8) as u32, 1), 256, 0, &[Arg::P(gu_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I(gu_blocks as i32)])?,
+                    GgmlType::Q8_0 => self.launch(self.ik.q80_to_q8, (gu_blocks.div_ceil(8) as u32, 1), 256, &[Arg::P(gu_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I(gu_blocks as i32)])?,
+                    other => return Err(format!("ink moe_batch_gpu unsupported gate_up type {}", other.name())),
+                }
+            }
+            let idx_p = idx_base + (offs[e] * 4) as u64;
+            let wts_p = idx_base + ((w_base + offs[e]) * 4) as u64;
+            self.mm.k.launch(self.mm.k.moe_gather, (m as u32, 1), 256, 0, &[Arg::P(fnorm_p), Arg::P(idx_p), Arg::P(x_g), Arg::I(d as i32)])?;
+            let gate_up_v = GpuMatrix::view(Fmt::Q8, conv_q, Some(conv_d), 2 * ff, d);
+            self.mm.matmul_one(&gate_up_v, x_g, gu_out, m, false, &self.s)?;
+            self.launch(self.ik.situ_f32, ((m * ff).div_ceil(256) as u32, 1), 256, &[Arg::P(gu_out), Arg::P(h_out), Arg::I(ff as i32), Arg::I(m as i32), Arg::F(gu_scale), Arg::F(c.situ_beta), Arg::F(c.situ_lb)])?;
+
+            // Convert down to Fmt::Q8 in conv_q / conv_d
+            if resident.is_some() {
+                self.launch(self.ik.nvfp4_split_to_q8, (dn_blocks.div_ceil(8) as u32, 1), 256, &[Arg::P(dn_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I(d as i32), Arg::I(ff as i32)])?;
+            } else {
+                match dn_ty {
+                    GgmlType::Nvfp4 => self.launch(self.ik.nvfp4_raw_to_q8, (dn_blocks.div_ceil(8) as u32, 1), 256, &[Arg::P(dn_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I(dn_blocks as i32)])?,
+                    GgmlType::Q8_0 => self.launch(self.ik.q80_to_q8, (dn_blocks.div_ceil(8) as u32, 1), 256, &[Arg::P(dn_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I(dn_blocks as i32)])?,
+                    GgmlType::Q5K => self.mm.k.launch(self.mm.k.q5k_to_q8, (dn_blocks.div_ceil(8) as u32, 1), 256, 0, &[Arg::P(dn_dev), Arg::P(conv_q), Arg::P(conv_d), Arg::I(dn_blocks as i32)])?,
+                    other => return Err(format!("ink moe_batch_gpu unsupported down type {}", other.name())),
+                }
+            }
+            let down_v = GpuMatrix::view(Fmt::Q8, conv_q, Some(conv_d), d, ff);
+            self.mm.matmul_one(&down_v, h_out, dn_out, m, false, &self.s)?;
+            self.launch(self.ik.moe_scatter_scale, (m as u32, 1), 256, &[Arg::P(mo_p), Arg::P(dn_out), Arg::P(idx_p), Arg::P(wts_p), Arg::F(dn_scale), Arg::I(d as i32)])?;
+
+            if let Some(slot_i) = staged_slot {
+                let ev = self.stage.as_ref().unwrap().comp_done[slot_i];
+                a.check(unsafe { (a.f.cuEventRecord)(ev, stream) }, "ink comp record")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves the recurrent short-conv state at the current position (~3.8 MB in host RAM) so a multi-turn
+    /// conversation can rewind to this boundary without re-prefilling the whole KV cache.
+    pub fn snapshot(&mut self) -> Result<(), String> {
+        if self.pos == 0 {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; self.conv.bytes];
+        self.mm.k.d2h(&mut buf, self.conv.ptr)?;
+        let swa_cap = (self.c.n_swa + self.prefill_b).min(self.ctx);
+        let swa_margin = swa_cap.saturating_sub(self.c.n_swa);
+        self.snapshots.retain(|(p, _)| *p < self.pos && self.swa_hwm.saturating_sub(*p) <= swa_margin);
+        if self.snapshots.len() >= 8 {
+            self.snapshots.remove(0);
+        }
+        self.snapshots.push((self.pos, buf));
+        Ok(())
+    }
+
+    /// Rewinds to `pos` (or the latest saved snapshot at or before `pos` whose SWA ring-buffer entries have not
+    /// been overwritten), returning the kept prefix length. Falls back to `reset()` if no valid snapshot exists.
+    pub fn truncate(&mut self, pos: usize) -> Result<usize, String> {
+        let swa_cap = (self.c.n_swa + self.prefill_b).min(self.ctx);
+        let swa_margin = swa_cap.saturating_sub(self.c.n_swa);
+        if pos == self.pos && self.swa_hwm.saturating_sub(pos) <= swa_margin {
+            return Ok(pos);
+        }
+        if pos < self.pos {
+            if let Some(idx) = self.snapshots.iter().rposition(|(p, _)| *p <= pos && self.swa_hwm.saturating_sub(*p) <= swa_margin) {
+                let (snap_pos, buf) = (self.snapshots[idx].0, self.snapshots[idx].1.clone());
+                let a = api()?;
+                a.check(unsafe { (a.f.cuCtxSynchronize)() }, "truncate pre-sync")?;
+                self.mm.k.h2d(self.conv.ptr, &buf)?;
+                self.pos = snap_pos;
+                self.snapshots.truncate(idx + 1);
+                return Ok(snap_pos);
+            }
+        }
+        self.reset()?;
+        Ok(0)
+    }
+
     /// Clears the recurrent short-conv states and resets position to 0 for a new conversation.
     pub fn reset(&mut self) -> Result<(), String> {
         let a = api()?;
@@ -2236,6 +2872,8 @@ impl<'a> GpuInkling<'a> {
             hp.err.set::<i32>(0, 0);
         }
         self.pos = 0;
+        self.swa_hwm = 0;
+        self.snapshots.clear();
         zero(&self.conv)?;
         a.check(unsafe { (a.f.cuCtxSynchronize)() }, "reset sync")?;
         Ok(())
@@ -2253,7 +2891,7 @@ impl<'a> GpuInkling<'a> {
     /// for all of a pass's tokens that picked it), the same arithmetic per token as `step`.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         let mut logits = Vec::new();
-        for chunk in tokens.chunks(PREFILL_B) {
+        for chunk in tokens.chunks(self.prefill_b) {
             if chunk.len() == 1 || self.wb.is_none() || (self.trace.is_some() && std::env::var_os("GHOST_INFER_INK_PREFILL_TRACE").is_none()) || self.counts.is_some() {
                 for &t in chunk {
                     logits = self.step(t)?;
@@ -2289,7 +2927,7 @@ impl<'a> GpuInkling<'a> {
         self.mm.k.h2d(self.w.mo.ptr, &e)?;
         // graphs from the second token on; not while tracing or timing kernels (they read and sync between launches)
         self.gmode = match self.gmode {
-            _ if (nb > 1 && nb != PREFILL_B) || std::env::var_os("GHOST_INFER_INK_NO_BATCH_GRAPHS").is_some_and(|_| nb > 1) || self.trace.is_some() || self.kprof.is_some() || self.counts.is_some() || std::env::var_os("GHOST_INFER_INK_NO_GRAPHS").is_some() => 0,
+            _ if (nb > 1 && (nb != self.prefill_b || self.stage.is_some())) || std::env::var_os("GHOST_INFER_INK_NO_BATCH_GRAPHS").is_some_and(|_| nb > 1) || self.trace.is_some() || self.kprof.is_some() || self.counts.is_some() || std::env::var_os("GHOST_INFER_INK_NO_GRAPHS").is_some() => 0,
             _ if self.graphs.is_empty() => 1,
             _ => 2,
         };
@@ -2336,6 +2974,7 @@ impl<'a> GpuInkling<'a> {
         self.mm.k.d2h(&mut logits, self.w.logits.ptr)?;
         self.hostprof[3] += tl.elapsed().as_secs_f64();
         self.pos += nb;
+        self.swa_hwm = self.swa_hwm.max(self.pos);
         Ok(logits)
     }
 

@@ -487,6 +487,11 @@ impl<'a> Inkling<'a> {
         (self.layers[il].gate_up[e], self.layers[il].down[e])
     }
 
+    pub fn expert_scales(&self, il: usize, e: usize) -> (f32, f32) {
+        let l = &self.layers[il];
+        (l.gu_scale.as_ref().map_or(1.0, |s| s[e]), l.down_scale.as_ref().map_or(1.0, |s| s[e]))
+    }
+
     pub fn embed(&self, token: u32) -> Vec<f32> {
         let mut e = vec![0f32; self.c.dim];
         self.tok_embd.row_f32(token as usize, &mut e);

@@ -5127,6 +5127,7 @@ api! {
     cuCtxSynchronize: fn() -> CuResult;
     cuStreamCreate: fn(*mut Ptr, u32) -> CuResult;
     cuStreamSynchronize: fn(Ptr) -> CuResult;
+    cuStreamWaitEvent: fn(Ptr, Ptr, u32) -> CuResult;
     cuStreamDestroy_v2: fn(Ptr) -> CuResult;
     cuMemAllocHost_v2: fn(*mut *mut c_void, usize) -> CuResult;
     cuMemHostAlloc: fn(*mut *mut c_void, usize, u32) -> CuResult;
