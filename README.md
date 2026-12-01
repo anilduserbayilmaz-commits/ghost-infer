@@ -187,9 +187,10 @@ New in 0.5.0:
 - **Inkling 2 Mini, engine preview.** Thinking Machines' looped mixture of experts (UD-Q3_K_XL, 13.6 GB) on an
   8 GB RTX 2060 SUPER: about 21 tokens/s writing (llama.cpp's best on the same PC: 16.8) and 47 reading a
   prompt. Runs on the CLI (`ghost-infer inkling-gpu-gen`) and through the OpenAI-compatible server
-  (`ghost-infer serve Inkling-2-Mini-UD-Q4_K_M.gguf --gpu --ctx 16384`), with chunked batched prefill and
-  multi-turn prefix reuse (`GHOST_INFER_INK_CPU_PREFILL=1` falls back to CPU-staged MoE prefill;
-  `GHOST_INFER_INK_PREFILL_B=<n>` overrides the VRAM-sized prefill chunk); chat page and desktop app come next.
+  (`ghost-infer serve Inkling-2-Mini-UD-Q4_K_M.gguf --gpu --ctx 16384`), with chunked batched prefill,
+  multi-turn prefix reuse, split `q8_0` KV cache and split-K decode attention (`GHOST_INFER_INK_CPU_PREFILL=1`,
+  `GHOST_INFER_INK_PREFILL_B=<n>`, `GHOST_INFER_INK_KV_F16=1`, `GHOST_INFER_INK_NO_SPLITK=1`,
+  `GHOST_INFER_INK_PROF_AT=<pos>`); chat page and desktop app come next.
 - **Fixes.** Markdown tables no longer crash the app, and GTX 10 series cards build the GPU kernels again.
 
 New in 0.4.0:

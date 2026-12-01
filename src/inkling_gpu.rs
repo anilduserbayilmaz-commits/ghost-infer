@@ -249,6 +249,33 @@ __global__ void ink_store_kv(const float* k, const float* v, unsigned short* kc,
     vc[row + e] = f2h(v[i]);
 }
 
+// this token's K and V into the slot's split q8_0 cache (cap*kvdim int8s, then cap*(kvdim/32) f16 scales), one warp per 32 values
+__global__ void ink_store_kv_q8(const float* k, const float* v, signed char* kc, signed char* vc, const int* posp, int cap, int kvdim, int B) {
+    const int b_idx = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int nblk = kvdim >> 5;
+    if (b_idx >= nblk * B) return;
+    const int tok = b_idx / nblk, blk = b_idx - tok * nblk;
+    const size_t row = (size_t)((*posp + tok) % cap);
+    unsigned short* kd = reinterpret_cast<unsigned short*>(kc + (size_t)cap * kvdim);
+    unsigned short* vd = reinterpret_cast<unsigned short*>(vc + (size_t)cap * kvdim);
+    const float vk = k[(size_t)b_idx * 32 + lane];
+    const float ak = warp_max(fabsf(vk));
+    const unsigned short dkh = f2h(ak / 127.f);
+    const float dkf = h2f(dkh);
+    int qk = dkf > 0.f ? __float2int_rn(vk / dkf) : 0;
+    if (qk > 127) qk = 127; else if (qk < -127) qk = -127;
+    kc[row * kvdim + blk * 32 + lane] = (signed char)qk;
+    if (lane == 0) kd[row * nblk + blk] = dkh;
+    const float vv = v[(size_t)b_idx * 32 + lane];
+    const float av = warp_max(fabsf(vv));
+    const unsigned short dvh = f2h(av / 127.f);
+    const float dvf = h2f(dvh);
+    int qv = dvf > 0.f ? __float2int_rn(vv / dvf) : 0;
+    if (qv > 127) qv = 127; else if (qv < -127) qv = -127;
+    vc[row * kvdim + blk * 32 + lane] = (signed char)qv;
+    if (lane == 0) vd[row * nblk + blk] = dvh;
+}
+
 // attention of query head h (block h, 128 threads, head size 128): scores q.k / sqrt(dh) plus the relative bias of
 // the distance (zero from `extent` on) minus the head's sink logit; keys within `window` (0: all); a softmax with
 // an extra zero logit (the sink); the values' mix times sigmoid(gate)
@@ -300,6 +327,212 @@ __global__ void ink_attn(const float* q, const float* r, const float* sinks, con
         acc += sc[dist] * h2f(vc[(size_t)(p % cap) * kvdim + g * dh + tid]);
     }
     out[h * dh + tid] = acc / tot * sigm(gate[h * dh + tid]);
+}
+
+// same as ink_attn, reading split q8_0 K and V caches
+__global__ void ink_attn_q8(const float* q, const float* r, const float* sinks, const float* rel_bias, const signed char* kc, const signed char* vc,
+                            const float* gate, float* out, float* scr, const int* posp, int cap, int window, int extent, int n_rel,
+                            int kvdim, int group, int max_n, float scale, int b0) {
+    __shared__ float sh[32];
+    __shared__ float qs[128], rs[32];
+    const int h = blockIdx.x, dh = 128, g = h / group, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int nh = gridDim.x, b = b0 + blockIdx.y;
+    const int pos = *posp + b;
+    q += (size_t)b * nh * dh;
+    r += (size_t)b * nh * n_rel;
+    sinks += (size_t)b * nh;
+    gate += (size_t)b * nh * dh;
+    out += (size_t)b * nh * dh;
+    scr += (size_t)blockIdx.y * nh * max_n;
+    int n = pos + 1;
+    if (window > 0 && n > window) n = window;
+    if (n > cap) n = cap;
+    qs[tid] = q[h * dh + tid];
+    if (tid < n_rel) rs[tid] = r[h * n_rel + tid];
+    __syncthreads();
+    const float t = sinks[h];
+    float* sc = scr + (size_t)h * max_n;
+    const int nblk = kvdim >> 5;
+    const unsigned short* kd_base = reinterpret_cast<const unsigned short*>(kc + (size_t)cap * kvdim);
+    const unsigned short* vd_base = reinterpret_cast<const unsigned short*>(vc + (size_t)cap * kvdim);
+    for (int dist = warp; dist < n; dist += 4) {
+        int p = pos - dist;
+        size_t row = (size_t)(p % cap);
+        const signed char* kr = kc + row * kvdim + g * dh;
+        const unsigned short* kd = kd_base + row * nblk + g * 4;
+        float s = 0.f;
+        #pragma unroll
+        for (int sb = 0; sb < 4; sb++) {
+            s += qs[sb * 32 + lane] * ((float)kr[sb * 32 + lane] * h2f(kd[sb]));
+        }
+        s = warp_sum(s);
+        if (lane == 0) {
+            float bi = 0.f;
+            if (dist < extent) for (int j = 0; j < n_rel; j++) bi += rel_bias[dist * n_rel + j] * rs[j];
+            sc[dist] = s * scale + bi - t;
+        }
+    }
+    __syncthreads();
+    float m = 0.f; // the sink's logit
+    for (int i = tid; i < n; i += blockDim.x) m = fmaxf(m, sc[i]);
+    m = block_max(m, sh);
+    float tot = 0.f;
+    for (int i = tid; i < n; i += blockDim.x) { float e = __expf(sc[i] - m); sc[i] = e; tot += e; }
+    tot = block_sum(tot, sh) + __expf(-m);
+    __syncthreads();
+    float acc = 0.f;
+    const int sub = tid >> 5;
+    for (int dist = 0; dist < n; dist++) {
+        int p = pos - dist;
+        size_t row = (size_t)(p % cap);
+        float dv = h2f(vd_base[row * nblk + g * 4 + sub]);
+        acc += sc[dist] * ((float)vc[row * kvdim + g * dh + tid] * dv);
+    }
+    out[h * dh + tid] = acc / tot * sigm(gate[h * dh + tid]);
+}
+
+// Split-K FlashDecoding for split q8_0 KV cache (group <= 4, dh = 128, n_rel <= 32).
+// Grid: (n_kv, n_splits), Block: 128 threads (4 warps). Reads K and V once per KV head (shared across
+// group query heads) with 32-bit coalesced loads and online softmax; writes partial (m, l, O[128]) per (h, split).
+__global__ void ink_attn_q8_splitk(const float* q, const float* r, const float* sinks, const float* rel_bias,
+                                   const signed char* kc, const signed char* vc, float* part, const int* posp,
+                                   int cap, int window, int extent, int n_rel, int kvdim, int group, int n_splits,
+                                   float scale, int b0) {
+    __shared__ float rs[4][32];
+    __shared__ float wm[4], wl[4], wo[4][128];
+    const int g = blockIdx.x, split = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n_kv = gridDim.x, nh = n_kv * group;
+    const int pos = *posp + b0;
+    int n = pos + 1;
+    if (window > 0 && n > window) n = window;
+    if (n > cap) n = cap;
+    const int chunk = (n + n_splits - 1) / n_splits;
+    const int d_start = split * chunk;
+    const int d_end = min(n, d_start + chunk);
+    if (d_start >= n) {
+        if (tid < group) {
+            float* dst = part + ((size_t)(g * group + tid) * n_splits + split) * 130;
+            dst[0] = -3.0e38f;
+            dst[1] = 0.f;
+        }
+        return;
+    }
+    q += (size_t)b0 * nh * 128;
+    r += (size_t)b0 * nh * n_rel;
+    sinks += (size_t)b0 * nh;
+    float q0[4], q1[4], q2[4], q3[4], sink_v[4];
+    float m[4], l[4], a0[4], a1[4], a2[4], a3[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        m[j] = -3.0e38f; l[j] = 0.f;
+        a0[j] = 0.f; a1[j] = 0.f; a2[j] = 0.f; a3[j] = 0.f;
+        q0[j] = 0.f; q1[j] = 0.f; q2[j] = 0.f; q3[j] = 0.f; sink_v[j] = 0.f;
+        if (j < group) {
+            const int h = g * group + j;
+            const float4 qf = reinterpret_cast<const float4*>(q + h * 128)[lane];
+            q0[j] = qf.x; q1[j] = qf.y; q2[j] = qf.z; q3[j] = qf.w;
+            sink_v[j] = sinks[h];
+            if (tid < n_rel) rs[j][tid] = r[h * n_rel + tid];
+        }
+    }
+    __syncthreads();
+    const int nblk = kvdim >> 5;
+    const unsigned short* kd_base = reinterpret_cast<const unsigned short*>(kc + (size_t)cap * kvdim);
+    const unsigned short* vd_base = reinterpret_cast<const unsigned short*>(vc + (size_t)cap * kvdim);
+    const int sb = lane >> 3;
+    for (int dist = d_start + warp; dist < d_end; dist += 4) {
+        const int p = pos - dist;
+        const size_t row = (size_t)(p % cap);
+        const int kw = reinterpret_cast<const int*>(kc + row * kvdim + g * 128)[lane];
+        const float dk = h2f(kd_base[row * nblk + g * 4 + sb]);
+        const float k0 = (float)(signed char)(kw) * dk;
+        const float k1 = (float)(signed char)(kw >> 8) * dk;
+        const float k2 = (float)(signed char)(kw >> 16) * dk;
+        const float k3 = (float)(signed char)(kw >> 24) * dk;
+        const int vw = reinterpret_cast<const int*>(vc + row * kvdim + g * 128)[lane];
+        const float dv = h2f(vd_base[row * nblk + g * 4 + sb]);
+        const float v0 = (float)(signed char)(vw) * dv;
+        const float v1 = (float)(signed char)(vw >> 8) * dv;
+        const float v2 = (float)(signed char)(vw >> 16) * dv;
+        const float v3 = (float)(signed char)(vw >> 24) * dv;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j < group) {
+                float s = warp_sum(q0[j] * k0 + q1[j] * k1 + q2[j] * k2 + q3[j] * k3);
+                float bi = 0.f;
+                if (dist < extent) {
+                    bi = (lane < n_rel) ? rel_bias[(size_t)dist * n_rel + lane] * rs[j][lane] : 0.f;
+                    bi = warp_sum(bi);
+                }
+                const float sc = s * scale + bi - sink_v[j];
+                const float mn = fmaxf(m[j], sc);
+                const float al = __expf(m[j] - mn);
+                const float pw = __expf(sc - mn);
+                m[j] = mn;
+                l[j] = l[j] * al + pw;
+                a0[j] = a0[j] * al + pw * v0;
+                a1[j] = a1[j] * al + pw * v1;
+                a2[j] = a2[j] * al + pw * v2;
+                a3[j] = a3[j] * al + pw * v3;
+            }
+        }
+    }
+    for (int j = 0; j < group; j++) {
+        __syncthreads();
+        if (lane == 0) {
+            wm[warp] = m[j];
+            wl[warp] = l[j];
+        }
+        wo[warp][4 * lane + 0] = a0[j];
+        wo[warp][4 * lane + 1] = a1[j];
+        wo[warp][4 * lane + 2] = a2[j];
+        wo[warp][4 * lane + 3] = a3[j];
+        __syncthreads();
+        float mb = -3.0e38f;
+        #pragma unroll
+        for (int w = 0; w < 4; w++) if (wl[w] > 0.f) mb = fmaxf(mb, wm[w]);
+        float lb = 0.f, ob = 0.f;
+        #pragma unroll
+        for (int w = 0; w < 4; w++) {
+            if (wl[w] > 0.f) {
+                const float e = __expf(wm[w] - mb);
+                lb += wl[w] * e;
+                ob += wo[w][tid] * e;
+            }
+        }
+        float* dst = part + ((size_t)(g * group + j) * n_splits + split) * 130;
+        if (tid == 0) {
+            dst[0] = mb;
+            dst[1] = lb;
+        }
+        dst[2 + tid] = ob;
+    }
+}
+
+// Log-sum-exp reduction over Split-K partials, including the sink logit (0.0) and output sigmoid gate.
+// Grid: (nh, 1), Block: 128 threads.
+__global__ void ink_attn_splitk_reduce(const float* part, const float* gate, float* out, int n_splits, int b0) {
+    const int h = blockIdx.x, nh = gridDim.x, tid = threadIdx.x;
+    gate += (size_t)b0 * nh * 128;
+    out += (size_t)b0 * nh * 128;
+    const float* base = part + (size_t)h * n_splits * 130;
+    float mb = 0.f; // sink logit = 0.0
+    for (int s = 0; s < n_splits; s++) {
+        const float ls = base[(size_t)s * 130 + 1];
+        if (ls > 0.f) mb = fmaxf(mb, base[(size_t)s * 130]);
+    }
+    float tot = __expf(-mb), acc = 0.f;
+    for (int s = 0; s < n_splits; s++) {
+        const float* ps = base + (size_t)s * 130;
+        const float ls = ps[1];
+        if (ls > 0.f) {
+            const float e = __expf(ps[0] - mb);
+            tot += ls * e;
+            acc += ps[2 + tid] * e;
+        }
+    }
+    out[h * 128 + tid] = (acc / tot) * sigm(gate[h * 128 + tid]);
 }
 
 // sigmoid routing: the k best experts by sigmoid(logit) + bias, weighted by their sigmoid renormalised, times scale
@@ -899,7 +1132,7 @@ __global__ void __launch_bounds__(128) ink_attn_online(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sinks,
     const float* __restrict__ rel_bias, const unsigned short* __restrict__ kc, const unsigned short* __restrict__ vc,
     const float* __restrict__ gate, float* __restrict__ out, const int* __restrict__ posp,
-    int cap, int window, int extent, int n_rel, int kvdim, int group, float scale, int nb) {
+    int cap, int window, int extent, int n_rel, int kvdim, int group, float scale, int nb, int kv_q8) {
     const int HD = 128, BQ = 64, BK = 32, LDW = HD / 2 + 4;
     const float LOG2E = 1.4426950408889634f;
     const float NEG_INF = -1.0e30f;
@@ -967,16 +1200,45 @@ __global__ void __launch_bounds__(128) ink_attn_online(
 
     for (int t0 = t_min; t0 < kmax; t0 += BK) {
         __syncthreads();
-        for (int idx = tid; idx < BK * HD / 4; idx += 128) {
-            int rr = idx / (HD / 4), c4 = idx % (HD / 4), kp = t0 + rr;
-            uint2 k4 = make_uint2(0u, 0u), v4 = k4;
-            if (kp < kv_len) {
-                size_t row = (size_t)(kp % cap) * kvdim + kvh * HD + 4 * c4;
-                k4 = *reinterpret_cast<const uint2*>(kc + row);
-                v4 = *reinterpret_cast<const uint2*>(vc + row);
+        if (kv_q8) {
+            const signed char* k_q = reinterpret_cast<const signed char*>(kc);
+            const unsigned short* k_d = reinterpret_cast<const unsigned short*>(k_q + (size_t)cap * kvdim);
+            const signed char* v_q = reinterpret_cast<const signed char*>(vc);
+            const unsigned short* v_d = reinterpret_cast<const unsigned short*>(v_q + (size_t)cap * kvdim);
+            const int nblk = kvdim >> 5;
+            for (int idx = tid; idx < BK * HD / 4; idx += 128) {
+                int rr = idx / (HD / 4), c4 = idx % (HD / 4), kp = t0 + rr;
+                uint2 k4 = make_uint2(0u, 0u), v4 = k4;
+                if (kp < kv_len) {
+                    size_t row = (size_t)(kp % cap);
+                    size_t qoff = row * kvdim + kvh * HD + 4 * c4;
+                    size_t doff = row * nblk + kvh * 4 + (c4 >> 3);
+                    int kq = *reinterpret_cast<const int*>(k_q + qoff);
+                    int vq = *reinterpret_cast<const int*>(v_q + qoff);
+                    float dk = h2f(k_d[doff]);
+                    float dv = h2f(v_d[doff]);
+                    k4 = make_uint2(
+                        pack_h2((float)(signed char)(kq & 0xff) * dk, (float)(signed char)((kq >> 8) & 0xff) * dk),
+                        pack_h2((float)(signed char)((kq >> 16) & 0xff) * dk, (float)(signed char)(kq >> 24) * dk));
+                    v4 = make_uint2(
+                        pack_h2((float)(signed char)(vq & 0xff) * dv, (float)(signed char)((vq >> 8) & 0xff) * dv),
+                        pack_h2((float)(signed char)((vq >> 16) & 0xff) * dv, (float)(signed char)(vq >> 24) * dv));
+                }
+                *reinterpret_cast<uint2*>(Ks + rr * LDW + 2 * c4) = k4;
+                *reinterpret_cast<uint2*>(Vs + rr * LDW + 2 * c4) = v4;
             }
-            *reinterpret_cast<uint2*>(Ks + rr * LDW + 2 * c4) = k4;
-            *reinterpret_cast<uint2*>(Vs + rr * LDW + 2 * c4) = v4;
+        } else {
+            for (int idx = tid; idx < BK * HD / 4; idx += 128) {
+                int rr = idx / (HD / 4), c4 = idx % (HD / 4), kp = t0 + rr;
+                uint2 k4 = make_uint2(0u, 0u), v4 = k4;
+                if (kp < kv_len) {
+                    size_t row = (size_t)(kp % cap) * kvdim + kvh * HD + 4 * c4;
+                    k4 = *reinterpret_cast<const uint2*>(kc + row);
+                    v4 = *reinterpret_cast<const uint2*>(vc + row);
+                }
+                *reinterpret_cast<uint2*>(Ks + rr * LDW + 2 * c4) = k4;
+                *reinterpret_cast<uint2*>(Vs + rr * LDW + 2 * c4) = v4;
+            }
         }
         __syncthreads();
         if (t0 > warp_last) continue;
@@ -1119,7 +1381,11 @@ struct InkKernels {
     conv: Ptr,
     clip: Ptr,
     store_kv: Ptr,
+    store_kv_q8: Ptr,
     attn: Ptr,
+    attn_q8: Ptr,
+    attn_q8_splitk: Ptr,
+    attn_splitk_reduce: Ptr,
     topk: Ptr,
     q8: Ptr,
     moe_gu: Ptr,
@@ -1212,7 +1478,11 @@ impl InkKernels {
                 conv: get("ink_conv")?,
                 clip: get("ink_clip")?,
                 store_kv: get("ink_store_kv")?,
+                store_kv_q8: get("ink_store_kv_q8")?,
                 attn: get("ink_attn")?,
+                attn_q8: get("ink_attn_q8")?,
+                attn_q8_splitk: get("ink_attn_q8_splitk")?,
+                attn_splitk_reduce: get("ink_attn_splitk_reduce")?,
                 topk: get("ink_topk")?,
                 q8: get("ink_q8")?,
                 moe_gu: get("ink_moe_gu")?,
@@ -1447,8 +1717,9 @@ pub struct GpuInkling<'a> {
     output: Result<(DeviceBuf, usize), GpuMatrix>,
     output_norm: DeviceBuf,
     output_res_q: DeviceBuf,
-    /// per slot: K and V caches (f16), rows (n_swa for sliding-window slots, ctx for full ones), and the conv state
+    /// per slot: K and V caches (q8_0 split or f16), rows (n_swa + PREFILL_B for SWA slots, ctx for full ones), and the conv state
     kv: Vec<(DeviceBuf, DeviceBuf, usize)>,
+    kv_q8: bool,
     conv: DeviceBuf,
     snapshots: Vec<(usize, Vec<u8>)>,
     w: Work,
@@ -1476,6 +1747,33 @@ pub struct GpuInkling<'a> {
     counts: Option<Vec<Vec<u64>>>,
     pub segtime: Option<Vec<(f64, usize)>>,
     seg: usize,
+    /// Opt-in single-token decode profiler (`GHOST_INFER_INK_PROF_AT=<pos>`): fires once when nb == 1 && pos >= target.
+    prof_target: Option<usize>,
+    prof_done: bool,
+    dprof: Option<DecodeProf>,
+}
+
+struct VisitProf {
+    slot: usize,
+    il: usize,
+    pass: usize,
+    swa: bool,
+    moe_loc: &'static str,
+    ev: [Ptr; 6], // 0:start, 1:pre_attn_end, 2:attn_end, 3:post_attn_end, 4:moe_gpu_end, 5:end
+    d2h_wait_ms: f64,
+    cpu_moe_ms: f64,
+    h2d_ms: f64,
+}
+
+struct DecodeProf {
+    pos: usize,
+    embed_h2d_ms: f64,
+    ev_emb0: Ptr,
+    ev_emb1: Ptr,
+    ev_head0: Ptr,
+    ev_head1: Ptr,
+    logits_d2h_ms: f64,
+    visits: Vec<VisitProf>,
 }
 
 fn f32_buf(up: &mut Uploader, v: &[f32]) -> Result<DeviceBuf, String> {
@@ -1642,7 +1940,7 @@ fn alloc_work(c: &Cfg, ctx: usize, nb: usize, logits_rows: usize) -> Result<Work
         c64: f(256 * nb)?,
         cgain: f(d)?,
         cforget: f(d)?,
-        scr: f(if nb > 1 { 1 } else { c.n_head * ctx })?,
+        scr: f(if nb > 1 { 1 } else { (c.n_head * ctx).max(c.n_head * 64 * 130) })?,
         pos: DeviceBuf::alloc(8)?, // the position, and the step count (hand-off numbers)
         pool: f(POOL_ROWS * d * nb)?,
         logits: f(logits_rows)?,
@@ -1777,6 +2075,8 @@ impl<'a> GpuInkling<'a> {
             }
         }
 
+        // caches: sliding-window slots hold the window, full ones the context (q8_0 by default; GHOST_INFER_INK_KV_F16=1 for f16)
+        let kv_q8 = std::env::var("GHOST_INFER_INK_KV_F16").map_or(true, |v| v != "1");
         // Choose the largest prefill chunk in [2048, 1024, 512, 256, 128] (capped by ctx) that does not cost
         // any full GPU expert layer compared to the 128-token baseline, so batched prefill never slows decode.
         let n_slots = c.n_slots();
@@ -1802,7 +2102,7 @@ impl<'a> GpuInkling<'a> {
             let budget = |nb: usize| -> usize {
                 let kv_b: usize = (0..n_slots).map(|s| {
                     let cap = if c.swa[slot_layer(s)] { (c.n_swa + nb).min(ctx) } else { ctx };
-                    4 * cap * kvd
+                    if kv_q8 { 2 * (cap * kvd + 2 * cap * (kvd / 32)) } else { 4 * cap * kvd }
                 }).sum();
                 kv_b + nb * per_tok_work + stage_fixed
             };
@@ -1815,10 +2115,14 @@ impl<'a> GpuInkling<'a> {
         eprintln!("[prefill batch: {prefill_b} tokens]");
         // caches: sliding-window slots hold the window, full ones the context
         let mut kv = Vec::with_capacity(n_slots);
+        let mut kv_bytes = 0usize;
         for s in 0..n_slots {
             let cap = if c.swa[slot_layer(s)] { (c.n_swa + prefill_b).min(ctx) } else { ctx };
-            kv.push((DeviceBuf::alloc(2 * cap * kvd)?, DeviceBuf::alloc(2 * cap * kvd)?, cap));
+            let one = if kv_q8 { cap * kvd + 2 * cap * (kvd / 32) } else { 2 * cap * kvd };
+            kv_bytes += 2 * one;
+            kv.push((DeviceBuf::alloc(one)?, DeviceBuf::alloc(one)?, cap));
         }
+        eprintln!("[kv cache: {} ({} MB); split-k decode: {} (n_head={}, n_kv={}, group={}, dh={}, n_rel={})]", if kv_q8 { "q8_0" } else { "f16" }, kv_bytes >> 20, if kv_q8 && c.dh == 128 && c.n_head / c.n_kv <= 4 && c.n_rel <= 32 && std::env::var_os("GHOST_INFER_INK_NO_SPLITK").is_none() { "ON" } else { "OFF" }, c.n_head, c.n_kv, c.n_head / c.n_kv, c.dh, c.n_rel);
         let conv_floats = (2 * kvd + 2 * c.dim) * (c.conv - 1);
         eprintln!("[vram free after weights: {} MB]", free_vram()? >> 20);
         let conv = DeviceBuf::alloc(4 * conv_floats * n_slots)?;
@@ -1861,7 +2165,7 @@ impl<'a> GpuInkling<'a> {
             _fold_signs: Vec::new(),
             _weights: None,
         };
-        let mut m = GpuInkling { cpu, c, mm, s, ik, layers, loops, tok_norm, output, output_norm, output_res_q, kv, conv, snapshots: Vec::new(), w, wb, prefill_b, nb: 1, hops, stage, heat: Vec::new(), swaps: 0, hop: 0, steps: 0, ctx, pos: 0, swa_hwm: 0, gpu_expert_layers: Vec::new(), trace: None, prof: [0.0; 2], hostprof: [0.0; 4], prof_layer: vec![(0.0, 0); 24], sc: Default::default(), kprof: std::env::var_os("GHOST_INFER_INK_KPROF").map(|_| Default::default()), graphs: Vec::new(), graphs_b: Vec::new(), gmode: 0, seg: 0, kev: Default::default(), segtime: std::env::var_os("GHOST_INFER_INK_SEGTIME").map(|_| Vec::new()), counts: None };
+        let mut m = GpuInkling { cpu, c, mm, s, ik, layers, loops, tok_norm, output, output_norm, output_res_q, kv, kv_q8, conv, snapshots: Vec::new(), w, wb, prefill_b, nb: 1, hops, stage, heat: Vec::new(), swaps: 0, hop: 0, steps: 0, ctx, pos: 0, swa_hwm: 0, gpu_expert_layers: Vec::new(), trace: None, prof: [0.0; 2], hostprof: [0.0; 4], prof_layer: vec![(0.0, 0); 24], sc: Default::default(), kprof: std::env::var_os("GHOST_INFER_INK_KPROF").map(|_| Default::default()), graphs: Vec::new(), graphs_b: Vec::new(), gmode: 0, seg: 0, kev: Default::default(), segtime: std::env::var_os("GHOST_INFER_INK_SEGTIME").map(|_| Vec::new()), counts: None, prof_target: std::env::var("GHOST_INFER_INK_PROF_AT").ok().and_then(|v| v.parse().ok()), prof_done: false, dprof: None };
         if std::env::var_os("GHOST_INFER_INK_COUNT").is_some() {
             m.counts = Some(vec![vec![0; m.c.n_exp]; m.c.n_layers]);
         }
@@ -2208,7 +2512,121 @@ impl<'a> GpuInkling<'a> {
 
     /// One-graph tokens (one token a pass, mapped hand-offs on).
     fn one_graph(&self) -> bool {
-        self.hops.is_some() && self.nb == 1
+        self.hops.is_some() && self.nb == 1 && self.dprof.is_none()
+    }
+
+    fn prof_ev(&self) -> Result<Ptr, String> {
+        let a = api()?;
+        let mut ev: Ptr = std::ptr::null_mut();
+        unsafe {
+            a.check((a.f.cuEventCreate)(&mut ev, 0), "dprof ev create")?;
+            a.check((a.f.cuEventRecord)(ev, self.mm.k.stream), "dprof ev record")?;
+        }
+        Ok(ev)
+    }
+
+    fn finish_dprof(&mut self, total_wall_ms: f64) -> Result<(), String> {
+        let Some(dp) = self.dprof.take() else { return Ok(()) };
+        let a = api()?;
+        a.check(unsafe { (a.f.cuCtxSynchronize)() }, "dprof sync")?;
+        let elapsed = |e0: Ptr, e1: Ptr| -> f64 {
+            if e0.is_null() || e1.is_null() {
+                return 0.0;
+            }
+            let mut ms = 0f32;
+            unsafe {
+                (a.f.cuEventElapsedTime)(&mut ms, e0, e1);
+            }
+            ms as f64
+        };
+        let destroy = |e: Ptr| {
+            if !e.is_null() {
+                unsafe {
+                    (a.f.cuEventDestroy_v2)(e);
+                }
+            }
+        };
+        let emb_gpu = elapsed(dp.ev_emb0, dp.ev_emb1);
+        let head_gpu = elapsed(dp.ev_head0, dp.ev_head1);
+        destroy(dp.ev_emb0);
+        destroy(dp.ev_emb1);
+        destroy(dp.ev_head0);
+        destroy(dp.ev_head1);
+
+        let mut sum_global_attn = 0.0;
+        let mut sum_swa_attn = 0.0;
+        let mut n_global = 0usize;
+        let mut n_swa = 0usize;
+        let mut sum_pre_attn = 0.0;
+        let mut sum_post_attn = 0.0;
+        let mut sum_moe_gpu = 0.0;
+        let mut sum_moe_post = 0.0;
+        let mut sum_d2h_wait = 0.0;
+        let mut sum_cpu_moe = 0.0;
+        let mut sum_h2d = 0.0;
+
+        let mut lines = Vec::new();
+        lines.push(format!("=== DECODE PROFILE at pos={} (ctx={}, kv={}) ===", dp.pos, self.ctx, if self.kv_q8 { "q8_0" } else { "f16" }));
+        lines.push(format!("GPU expert layers: {:?}", self.gpu_expert_layers));
+        lines.push("slot | il | pass | type | moe  | pre_att | attn_ms | post_att | moe_gpu | moe_post | d2h_wait | cpu_moe | h2d_ms".to_string());
+        for v in &dp.visits {
+            let pre = elapsed(v.ev[0], v.ev[1]);
+            let att = elapsed(v.ev[1], v.ev[2]);
+            let post = elapsed(v.ev[2], v.ev[3]);
+            let mg = if v.moe_loc == "CPU" { 0.0 } else { elapsed(v.ev[3], v.ev[4]) };
+            let mp = elapsed(v.ev[4], v.ev[5]);
+            for &e in &v.ev {
+                destroy(e);
+            }
+            if v.swa {
+                sum_swa_attn += att;
+                n_swa += 1;
+            } else {
+                sum_global_attn += att;
+                n_global += 1;
+            }
+            sum_pre_attn += pre;
+            sum_post_attn += post;
+            sum_moe_gpu += mg;
+            sum_moe_post += mp;
+            sum_d2h_wait += v.d2h_wait_ms;
+            sum_cpu_moe += v.cpu_moe_ms;
+            sum_h2d += v.h2d_ms;
+            lines.push(format!(
+                "{:4} | {:2} | {:4} | {:4} | {:4} | {:7.3} | {:7.3} | {:8.3} | {:7.3} | {:8.3} | {:8.3} | {:7.3} | {:6.3}",
+                v.slot,
+                v.il,
+                v.pass,
+                if v.swa { "SWA" } else { "GLOB" },
+                v.moe_loc,
+                pre,
+                att,
+                post,
+                mg,
+                mp,
+                v.d2h_wait_ms,
+                v.cpu_moe_ms,
+                v.h2d_ms
+            ));
+        }
+        let sum_gpu_all = emb_gpu + sum_pre_attn + sum_global_attn + sum_swa_attn + sum_post_attn + sum_moe_gpu + sum_moe_post + head_gpu;
+        let sum_dma_sync = dp.embed_h2d_ms + sum_d2h_wait + sum_h2d + dp.logits_d2h_ms;
+        lines.push("--- SUMMARY (ms) ---".to_string());
+        lines.push(format!("Global Attention ({n_global} visits) : {:7.3} ms (avg {:.3} ms/visit)", sum_global_attn, sum_global_attn / n_global.max(1) as f64));
+        lines.push(format!("SWA Attention    ({n_swa} visits) : {:7.3} ms (avg {:.3} ms/visit)", sum_swa_attn, sum_swa_attn / n_swa.max(1) as f64));
+        lines.push(format!("Pre/Post Attn GPU (dense+conv) : {:7.3} ms (pre {:.3} + post {:.3} + moe_post {:.3})", sum_pre_attn + sum_post_attn + sum_moe_post, sum_pre_attn, sum_post_attn, sum_moe_post));
+        lines.push(format!("MoE on GPU (resident layers)   : {:7.3} ms", sum_moe_gpu));
+        lines.push(format!("Embed RMS + LM Head (GPU)      : {:7.3} ms (emb {:.3} + head {:.3})", emb_gpu + head_gpu, emb_gpu, head_gpu));
+        lines.push(format!("Total GPU kernel time (events) : {:7.3} ms", sum_gpu_all));
+        lines.push(format!("MoE on CPU (wall)              : {:7.3} ms", sum_cpu_moe));
+        lines.push(format!("DMA / Sync (wall)              : {:7.3} ms (emb_h2d {:.3} + d2h_wait {:.3} + h2d {:.3} + logits_d2h {:.3})", sum_dma_sync, dp.embed_h2d_ms, sum_d2h_wait, sum_h2d, dp.logits_d2h_ms));
+        lines.push(format!("Total single-token wall time   : {:7.3} ms ({:.2} tok/s)", total_wall_ms, 1000.0 / total_wall_ms.max(1e-6)));
+        let report = lines.join("\n");
+        eprintln!("\n{report}\n");
+        if let Ok(path) = std::env::var("GHOST_INFER_INK_PROF_OUT") {
+            let _ = std::fs::write(&path, &report);
+        }
+        Ok(())
     }
 
     /// The GPU side of a hand-off: `x` (and the picks and weights when `picks` is given) out to the host, then
@@ -2351,6 +2769,30 @@ impl<'a> GpuInkling<'a> {
         let c = self.c.clone();
         let d = c.dim;
         let kvd = c.n_kv * c.dh;
+        let dp_idx = if self.dprof.is_some() {
+            let pass = if slot < c.n_layers { 0 } else { 1 + (slot - c.n_layers) / (c.loop_end - c.loop_start) };
+            let moe_loc = match &self.layers[il].experts {
+                Some(e) if e.resident.is_none() => "GPU",
+                Some(_) => "PART",
+                None => "CPU",
+            };
+            let ev0 = self.prof_ev()?;
+            let dp = self.dprof.as_mut().unwrap();
+            dp.visits.push(VisitProf {
+                slot,
+                il,
+                pass,
+                swa: self.layers[il].swa,
+                moe_loc,
+                ev: [ev0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()],
+                d2h_wait_ms: 0.0,
+                cpu_moe_ms: 0.0,
+                h2d_ms: 0.0,
+            });
+            Some(dp.visits.len() - 1)
+        } else {
+            None
+        };
         let (x, inp, inpc, nrm) = (self.w.x.ptr, self.w.inp.ptr, self.w.inpc.ptr, self.w.nrm.ptr);
         let (nb, dn) = (self.nb, d * self.nb);
         // multi-row buffers hold row j for all the pass's tokens together
@@ -2411,8 +2853,18 @@ impl<'a> GpuInkling<'a> {
         self.note(|| format!("Vcur-{slot}"), v, kvd)?;
         let (l, w) = (&self.layers[il], &self.w);
         let (kc, vc, cap) = (&self.kv[slot].0, &self.kv[slot].1, self.kv[slot].2);
-        self.elem(self.ik.store_kv, &[Arg::P(w.k.ptr), Arg::P(w.v.ptr), Arg::P(kc.ptr), Arg::P(vc.ptr), Arg::P(w.pos.ptr), Arg::I(cap as i32), Arg::I(kvd as i32), Arg::I(nb as i32)], kvd * nb)?;
+        if self.kv_q8 {
+            self.launch(self.ik.store_kv_q8, (((kvd / 32) * nb).div_ceil(8) as u32, 1), 256, &[Arg::P(w.k.ptr), Arg::P(w.v.ptr), Arg::P(kc.ptr), Arg::P(vc.ptr), Arg::P(w.pos.ptr), Arg::I(cap as i32), Arg::I(kvd as i32), Arg::I(nb as i32)])?;
+        } else {
+            self.elem(self.ik.store_kv, &[Arg::P(w.k.ptr), Arg::P(w.v.ptr), Arg::P(kc.ptr), Arg::P(vc.ptr), Arg::P(w.pos.ptr), Arg::I(cap as i32), Arg::I(kvd as i32), Arg::I(nb as i32)], kvd * nb)?;
+        }
         let (window, extent) = if l.swa { (c.n_swa, c.n_swa) } else { (0, c.rel_extent) };
+        if let Some(vi) = dp_idx {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().visits[vi].ev[1] = ev;
+        }
+        let (l, w) = (&self.layers[il], &self.w);
+        let (kc, vc, cap) = (&self.kv[slot].0, &self.kv[slot].1, self.kv[slot].2);
         if nb > 1 {
             self.launch(
                 self.ik.attn_online,
@@ -2436,13 +2888,58 @@ impl<'a> GpuInkling<'a> {
                     Arg::I((c.n_head / c.n_kv) as i32),
                     Arg::F(1.0 / (c.dh as f32).sqrt()),
                     Arg::I(nb as i32),
+                    Arg::I(self.kv_q8 as i32),
                 ],
             )?;
+        } else if self.kv_q8 && c.dh == 128 && c.n_head / c.n_kv <= 4 && c.n_rel <= 32 && std::env::var_os("GHOST_INFER_INK_NO_SPLITK").is_none() {
+            // Split-K FlashDecoding for split q8_0 KV cache (CUDA-Graph-safe fixed split counts; bit-exact for nb == 1 and verify_batch)
+            let scr_ptr = if nb > 1 { self.wb.as_ref().unwrap().scr.ptr } else { w.scr.ptr };
+            let n_splits: usize = if l.swa { 16 } else { 64 };
+            let group = c.n_head / c.n_kv;
+            for b0 in 0..nb {
+                self.launch(
+                    self.ik.attn_q8_splitk,
+                    (c.n_kv as u32, n_splits as u32),
+                    128,
+                    &[
+                        Arg::P(w.q.ptr),
+                        Arg::P(w.r.ptr),
+                        Arg::P(w.sinks.ptr),
+                        Arg::P(l.rel_bias.ptr),
+                        Arg::P(kc.ptr),
+                        Arg::P(vc.ptr),
+                        Arg::P(scr_ptr),
+                        Arg::P(w.pos.ptr),
+                        Arg::I(cap as i32),
+                        Arg::I(window as i32),
+                        Arg::I(extent as i32),
+                        Arg::I(c.n_rel as i32),
+                        Arg::I(kvd as i32),
+                        Arg::I(group as i32),
+                        Arg::I(n_splits as i32),
+                        Arg::F(1.0 / (c.dh as f32).sqrt()),
+                        Arg::I(b0 as i32),
+                    ],
+                )?;
+                self.launch(
+                    self.ik.attn_splitk_reduce,
+                    (c.n_head as u32, 1),
+                    128,
+                    &[
+                        Arg::P(scr_ptr),
+                        Arg::P(w.gate.ptr),
+                        Arg::P(w.att.ptr),
+                        Arg::I(n_splits as i32),
+                        Arg::I(b0 as i32),
+                    ],
+                )?;
+            }
         } else {
         // queries 8 at a time (the scores' scratch holds 8)
+        let attn_k = if self.kv_q8 { self.ik.attn_q8 } else { self.ik.attn };
         for b0 in (0..nb).step_by(8) {
         self.launch(
-            self.ik.attn,
+            attn_k,
             (c.n_head as u32, (nb - b0).min(8) as u32),
             128,
             &[
@@ -2469,6 +2966,11 @@ impl<'a> GpuInkling<'a> {
         )?;
         }
         }
+        if let Some(vi) = dp_idx {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().visits[vi].ev[2] = ev;
+        }
+        let (l, w) = (&self.layers[il], &self.w);
         self.mms(&[(&l.wo, w.att.ptr, w.a.ptr)])?;
         self.conv(w.a.ptr, l.post_conv.ptr, 0, slot, 2 * kvd, w.a2.ptr, d)?;
         let a2 = self.w.a2.ptr;
@@ -2495,6 +2997,11 @@ impl<'a> GpuInkling<'a> {
             f = w.f2.ptr;
         }
         self.rms(f, l.ffn_norm.ptr, w.fnorm.ptr, 1, d, c.eps)?;
+        if let Some(vi) = dp_idx {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().visits[vi].ev[3] = ev;
+        }
+        let (l, w) = (&self.layers[il], &self.w);
         if nb > 1 && self.trace.is_none() && self.stage.is_some() {
             self.moe_batch_gpu(il, nb)?;
         } else {
@@ -2553,6 +3060,12 @@ impl<'a> GpuInkling<'a> {
                     256,
                     &[Arg::P(e.down.ptr), Arg::P(e.down_bytes as u64), Arg::P(picks_b), Arg::P(weights_b), Arg::P(e.down_scale.ptr), Arg::P(w.hq.ptr), Arg::P(w.hd.ptr), Arg::P(mo_b), Arg::I(d as i32), Arg::I(c.ff_exp as i32), Arg::I(c.k as i32), Arg::P(e.slot.ptr)],
                 )?;
+                if let Some(vi) = dp_idx {
+                    let ev = self.prof_ev()?;
+                    self.dprof.as_mut().unwrap().visits[vi].ev[4] = ev;
+                }
+                let (l, w) = (&self.layers[il], &self.w);
+                let e = l.experts.as_ref().unwrap();
                 if let (true, Some(res)) = (mapped_partial, &e.resident) {
                     // the GPU's part runs while the CPU does the picks it does not hold; the GPU then waits for its sum
                     let res = res.clone();
@@ -2591,13 +3104,22 @@ impl<'a> GpuInkling<'a> {
                     } else {
                         self.cpu.moe_batch(il, &xn, Some(&mine), &mut self.sc)
                     };
-                    self.prof[0] += (t1 - t0).as_secs_f64();
-                    self.prof[1] += t1.elapsed().as_secs_f64();
-                    self.prof_layer[il].0 += t1.elapsed().as_secs_f64();
+                    let d2h_s = (t1 - t0).as_secs_f64();
+                    let cpu_s = t1.elapsed().as_secs_f64();
+                    self.prof[0] += d2h_s;
+                    self.prof[1] += cpu_s;
+                    self.prof_layer[il].0 += cpu_s;
                     self.prof_layer[il].1 += 1;
                     let th = std::time::Instant::now();
                     self.mm.k.h2d(mcpu, &out)?;
-                    self.hostprof[2] += th.elapsed().as_secs_f64();
+                    let h2d_s = th.elapsed().as_secs_f64();
+                    self.hostprof[2] += h2d_s;
+                    if let Some(vi) = dp_idx {
+                        let v = &mut self.dprof.as_mut().unwrap().visits[vi];
+                        v.d2h_wait_ms += d2h_s * 1e3;
+                        v.cpu_moe_ms += cpu_s * 1e3;
+                        v.h2d_ms += h2d_s * 1e3;
+                    }
                     self.seg_begin()?;
                     let w = &self.w;
                     self.elem(self.ik.add, &[Arg::P(w.mo.ptr), Arg::P(w.mcpu.ptr), Arg::P(w.mo.ptr), Arg::I(dn as i32)], dn)?;
@@ -2638,13 +3160,24 @@ impl<'a> GpuInkling<'a> {
                     }
                 }
                 let out = if nb == 1 { self.cpu.moe_by_layer(il, &xn, &mut self.sc) } else { self.cpu.moe_batch(il, &xn, None, &mut self.sc) };
-                self.prof[0] += (t1 - t0).as_secs_f64();
-                self.prof[1] += t1.elapsed().as_secs_f64();
-                self.prof_layer[il].0 += t1.elapsed().as_secs_f64();
+                let d2h_s = (t1 - t0).as_secs_f64();
+                let cpu_s = t1.elapsed().as_secs_f64();
+                self.prof[0] += d2h_s;
+                self.prof[1] += cpu_s;
+                self.prof_layer[il].0 += cpu_s;
                 self.prof_layer[il].1 += 1;
                 let th = std::time::Instant::now();
                 self.mm.k.h2d(self.w.mo.ptr, &out)?;
-                self.hostprof[2] += th.elapsed().as_secs_f64();
+                let h2d_s = th.elapsed().as_secs_f64();
+                self.hostprof[2] += h2d_s;
+                if let Some(vi) = dp_idx {
+                    let ev = self.prof_ev()?;
+                    let v = &mut self.dprof.as_mut().unwrap().visits[vi];
+                    v.ev[4] = ev;
+                    v.d2h_wait_ms += d2h_s * 1e3;
+                    v.cpu_moe_ms += cpu_s * 1e3;
+                    v.h2d_ms += h2d_s * 1e3;
+                }
                 self.seg_begin()?;
             }
         }
@@ -2655,6 +3188,10 @@ impl<'a> GpuInkling<'a> {
         self.note(|| format!("ffn_out-{slot}"), mo2, d)?;
         let w = &self.w;
         self.elem(self.ik.add, &[Arg::P(fi), Arg::P(w.mo2.ptr), Arg::P(w.x.ptr), Arg::I(dn as i32)], dn)?;
+        if let Some(vi) = dp_idx {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().visits[vi].ev[5] = ev;
+        }
         self.note(|| format!("l_out-{slot}"), x, d)?;
         Ok(())
     }
@@ -2918,16 +3455,34 @@ impl<'a> GpuInkling<'a> {
         if self.pos + nb > self.ctx {
             return Err(format!("the context of {} tokens is full", self.ctx));
         }
+        let prof_wall = std::time::Instant::now();
+        if nb == 1 && !self.prof_done && self.prof_target.is_some_and(|t| self.pos >= t) {
+            self.prof_done = true;
+            self.dprof = Some(DecodeProf {
+                pos: self.pos,
+                embed_h2d_ms: 0.0,
+                ev_emb0: std::ptr::null_mut(),
+                ev_emb1: std::ptr::null_mut(),
+                ev_head0: std::ptr::null_mut(),
+                ev_head1: std::ptr::null_mut(),
+                logits_d2h_ms: 0.0,
+                visits: Vec::with_capacity(48),
+            });
+        }
         self.steps += 1;
         if nb == 1 && self.trace.is_none() {
             self.swaps += self.swap_experts()?;
         }
+        let te = std::time::Instant::now();
         self.mm.k.h2d(self.w.pos.ptr, &[self.pos as i32, self.steps])?;
         let e: Vec<f32> = tokens.iter().flat_map(|&t| self.cpu.embed(t)).collect();
         self.mm.k.h2d(self.w.mo.ptr, &e)?;
+        if let Some(dp) = self.dprof.as_mut() {
+            dp.embed_h2d_ms = te.elapsed().as_secs_f64() * 1e3;
+        }
         // graphs from the second token on; not while tracing or timing kernels (they read and sync between launches)
         self.gmode = match self.gmode {
-            _ if (nb > 1 && (nb != self.prefill_b || self.stage.is_some())) || std::env::var_os("GHOST_INFER_INK_NO_BATCH_GRAPHS").is_some_and(|_| nb > 1) || self.trace.is_some() || self.kprof.is_some() || self.counts.is_some() || std::env::var_os("GHOST_INFER_INK_NO_GRAPHS").is_some() => 0,
+            _ if self.dprof.is_some() || (nb > 1 && (nb != self.prefill_b || self.stage.is_some())) || std::env::var_os("GHOST_INFER_INK_NO_BATCH_GRAPHS").is_some_and(|_| nb > 1) || self.trace.is_some() || self.kprof.is_some() || self.counts.is_some() || std::env::var_os("GHOST_INFER_INK_NO_GRAPHS").is_some() => 0,
             _ if self.graphs.is_empty() => 1,
             _ => 2,
         };
@@ -2972,7 +3527,15 @@ impl<'a> GpuInkling<'a> {
         let mut logits = vec![0f32; c.vocab];
         let tl = std::time::Instant::now();
         self.mm.k.d2h(&mut logits, self.w.logits.ptr)?;
-        self.hostprof[3] += tl.elapsed().as_secs_f64();
+        let ld_s = tl.elapsed().as_secs_f64();
+        self.hostprof[3] += ld_s;
+        if let Some(dp) = self.dprof.as_mut() {
+            dp.logits_d2h_ms = ld_s * 1e3;
+        }
+        if self.dprof.is_some() {
+            let total_ms = prof_wall.elapsed().as_secs_f64() * 1e3;
+            self.finish_dprof(total_ms)?;
+        }
         self.pos += nb;
         self.swa_hwm = self.swa_hwm.max(self.pos);
         Ok(logits)
@@ -2983,7 +3546,15 @@ impl<'a> GpuInkling<'a> {
         let c = self.c.clone();
         let d = c.dim;
         let dn = d * nb;
+        if self.dprof.is_some() {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().ev_emb0 = ev;
+        }
         self.rms(self.w.mo.ptr, self.tok_norm.ptr, self.w.x.ptr, 1, d, c.eps)?;
+        if self.dprof.is_some() {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().ev_emb1 = ev;
+        }
         let x = self.w.x.ptr;
         self.note(|| "embd_norm".into(), x, d)?;
         let row = |p: u64, j: usize| p + (4 * j * dn) as u64;
@@ -3026,6 +3597,10 @@ impl<'a> GpuInkling<'a> {
         if next > POOL_ROWS {
             return Err(format!("{next} depth states, the pool holds {POOL_ROWS}"));
         }
+        if self.dprof.is_some() {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().ev_head0 = ev;
+        }
         let mut st = blocks.clone();
         st.push(x);
         self.mix(&st, self.output_res_q.ptr, 1, self.w.f.ptr)?;
@@ -3047,6 +3622,10 @@ impl<'a> GpuInkling<'a> {
         head?;
         if c.softcap != 0.0 {
             self.elem(self.ik.softcap, &[Arg::P(self.w.logits.ptr), Arg::I(c.vocab as i32), Arg::F(c.softcap)], c.vocab)?;
+        }
+        if self.dprof.is_some() {
+            let ev = self.prof_ev()?;
+            self.dprof.as_mut().unwrap().ev_head1 = ev;
         }
         Ok(())
     }
